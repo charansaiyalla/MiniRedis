@@ -39,3 +39,6 @@ Testing/
 CTestTestfile.cmake
 .ninja_deps
 .ninja_log
+
+# Extra build folders, e.g. build-release for benchmarks
+build-*/

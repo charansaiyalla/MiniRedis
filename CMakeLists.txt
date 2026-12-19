@@ -59,6 +59,16 @@ add_executable(
 target_link_libraries(MiniRedis PRIVATE miniredis_core miniredis_warnings)
 
 # ---------------------------------------------------------------------------
+# Benchmarks
+# ---------------------------------------------------------------------------
+# Measurement harness, kept separate from production code and not part of
+# CTest. Build it in Release for meaningful numbers (see benchmarks/).
+option(MINIREDIS_BUILD_BENCHMARKS "Build the miniredis_bench executable" ON)
+if(MINIREDIS_BUILD_BENCHMARKS)
+    add_subdirectory(benchmarks)
+endif()
+
+# ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
 # GoogleTest is not configured yet; tests are standalone executables that

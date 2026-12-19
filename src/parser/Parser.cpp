@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace miniredis::parser {
 
@@ -122,7 +123,14 @@ ParseResult parseSet(const CommandSpec& spec, Scanner& scanner)
         return usageError(spec, "SET requires a value after the key.");
     }
     const std::string_view value = scanner.restAfterSeparator();
-    return Command{spec.type, {std::string(key), std::string(value)}};
+    // Built element by element rather than from a braced list: the elements
+    // of an initializer_list are const, so the vector would have to copy each
+    // string a second time. emplace_back constructs each one once, in place.
+    std::vector<std::string> arguments;
+    arguments.reserve(2);
+    arguments.emplace_back(key);
+    arguments.emplace_back(value);
+    return Command{spec.type, std::move(arguments)};
 }
 
 ParseResult parseFixedArity(const CommandSpec& spec, Scanner& scanner, std::size_t expected)

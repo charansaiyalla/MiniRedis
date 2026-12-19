@@ -123,8 +123,10 @@ CommandResult CommandProcessor::execute(const Command& command)
     case CommandType::GET:
         // An empty stored value comes back as an engaged optional holding "",
         // so it is reported as "" and never confused with a missing key.
-        if (const auto value = storage_.get(args[0])) {
-            return success(*value);
+        // Not const, so the string returned by get() can be moved into the
+        // result instead of being copied a second time.
+        if (auto value = storage_.get(args[0])) {
+            return success(std::move(*value));
         }
         return success(std::string(kNil));
 
