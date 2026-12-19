@@ -21,26 +21,52 @@ if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
 endif()
 
 # ---------------------------------------------------------------------------
+# Shared compiler warnings
+# ---------------------------------------------------------------------------
+# Linked PRIVATE by every target so all of them get the same warning flags.
+add_library(miniredis_warnings INTERFACE)
+
+if(MSVC)
+    target_compile_options(miniredis_warnings INTERFACE /W4 /permissive-)
+else()
+    target_compile_options(miniredis_warnings INTERFACE -Wall -Wextra -Wpedantic)
+endif()
+
+# ---------------------------------------------------------------------------
+# Core library
+# ---------------------------------------------------------------------------
+# All module code lives here so the application and the tests link against
+# the same compiled implementation. Add new module sources to this list.
+add_library(
+    miniredis_core STATIC
+    src/storage/StorageEngine.cpp
+)
+
+target_include_directories(miniredis_core PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(miniredis_core PRIVATE miniredis_warnings)
+
+# ---------------------------------------------------------------------------
 # Application
 # ---------------------------------------------------------------------------
-# When module sources (src/cli, src/parser, src/processor, src/storage) are
-# added, move them into a library target (e.g. miniredis_core) that both this
-# executable and the test executable link against. main.cpp stays here.
 add_executable(
     MiniRedis
     src/main.cpp
 )
 
-target_include_directories(MiniRedis PRIVATE ${PROJECT_SOURCE_DIR}/include)
-
-if(MSVC)
-    target_compile_options(MiniRedis PRIVATE /W4 /permissive-)
-else()
-    target_compile_options(MiniRedis PRIVATE -Wall -Wextra -Wpedantic)
-endif()
+target_link_libraries(MiniRedis PRIVATE miniredis_core miniredis_warnings)
 
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
-# GoogleTest is not configured yet. When it is added (e.g. via FetchContent),
-# call enable_testing() and add_subdirectory(tests) here.
+# GoogleTest is not configured yet; tests are standalone executables that
+# exit non-zero on failure. Run them with: ctest --test-dir build
+enable_testing()
+
+add_executable(
+    storage_engine_tests
+    tests/storage/StorageEngineTest.cpp
+)
+
+target_link_libraries(storage_engine_tests PRIVATE miniredis_core miniredis_warnings)
+
+add_test(NAME StorageEngine COMMAND storage_engine_tests)
