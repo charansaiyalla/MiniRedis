@@ -31,3 +31,11 @@ Thumbs.db
 *.lib
 *.dll
 *.so
+
+# CMake / CTest output in non-default build folders
+cmake-build-*/
+out/
+Testing/
+CTestTestfile.cmake
+.ninja_deps
+.ninja_log

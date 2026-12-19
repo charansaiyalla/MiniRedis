@@ -34,7 +34,8 @@ This project focuses on software engineering principles, clean architecture, mod
 ## Technologies
 
 - C++20
-- CMake
+- CMake (3.20+) with Ninja
+- GCC (MinGW-w64 via MSYS2 on Windows)
 - Git
 - GoogleTest (Later)
 
@@ -45,13 +46,38 @@ MiniRedis/
 │
 ├── docs/
 ├── include/
+│   ├── cli/
+│   ├── parser/
+│   ├── processor/
+│   └── storage/
 ├── src/
+│   ├── cli/
+│   ├── parser/
+│   ├── processor/
+│   ├── storage/
+│   └── main.cpp
 ├── tests/
+│   ├── cli/
+│   ├── parser/
+│   ├── processor/
+│   └── storage/
 ├── README.md
 ├── CMakeLists.txt
 └── .gitignore
 ```
 
+Empty module directories contain a `.gitkeep` placeholder so Git tracks them.
+
+## Building
+
+```
+cmake -S . -B build -G Ninja
+cmake --build build
+./build/MiniRedis
+```
+
 ## Status
 
-🚧 Under Development
+🚧 Under Development. The project skeleton and build system are in place; the
+executable currently only prints `MiniRedis Starting...`. No database
+functionality is implemented yet.
