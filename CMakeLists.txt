@@ -39,6 +39,7 @@ endif()
 # the same compiled implementation. Add new module sources to this list.
 add_library(
     miniredis_core STATIC
+    src/cli/CLI.cpp
     src/parser/Parser.cpp
     src/processor/CommandProcessor.cpp
     src/storage/StorageEngine.cpp
@@ -90,3 +91,12 @@ add_executable(
 target_link_libraries(command_processor_tests PRIVATE miniredis_core miniredis_warnings)
 
 add_test(NAME CommandProcessor COMMAND command_processor_tests)
+
+add_executable(
+    cli_tests
+    tests/cli/CLITest.cpp
+)
+
+target_link_libraries(cli_tests PRIVATE miniredis_core miniredis_warnings)
+
+add_test(NAME CLI COMMAND cli_tests)
