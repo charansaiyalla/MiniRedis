@@ -1,0 +1,14 @@
+INVALID
+INVALID again
+GET
+SET
+SET a
+SET a 1
+nope
+GET a
+DELETE a b
+GET a
+   
+
+SIZE
+EXIT

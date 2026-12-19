@@ -100,3 +100,51 @@ add_executable(
 target_link_libraries(cli_tests PRIVATE miniredis_core miniredis_warnings)
 
 add_test(NAME CLI COMMAND cli_tests)
+
+add_executable(
+    stress_tests
+    tests/stress/StressTest.cpp
+)
+
+target_link_libraries(stress_tests PRIVATE miniredis_core miniredis_warnings)
+
+add_test(NAME Stress COMMAND stress_tests)
+
+# End-to-end scenarios: run the real MiniRedis executable with scripted input
+# and compare its stdout with an expected transcript (see RunScenario.cmake).
+set(MINIREDIS_E2E_SCENARIOS
+    a_basic_operations
+    b_overwrite
+    c_empty_value
+    d_error_handling
+    e_case_sensitivity
+    f_multiple_operations
+    g_eof
+    h_exit_termination
+    i_crlf_line_endings
+    j_error_recovery
+)
+
+foreach(scenario IN LISTS MINIREDIS_E2E_SCENARIOS)
+    set(crlf OFF)
+    if(scenario STREQUAL "i_crlf_line_endings")
+        set(crlf ON)
+    endif()
+    add_test(
+        NAME E2E.${scenario}
+        COMMAND ${CMAKE_COMMAND}
+            -DEXE=$<TARGET_FILE:MiniRedis>
+            -DSCENARIO=${PROJECT_SOURCE_DIR}/tests/e2e/scenarios/${scenario}
+            -DWORK_DIR=${PROJECT_BINARY_DIR}/e2e
+            -DCRLF=${crlf}
+            -P ${PROJECT_SOURCE_DIR}/tests/e2e/RunScenario.cmake
+    )
+    list(APPEND MINIREDIS_TESTS E2E.${scenario})
+endforeach()
+
+# CTest's default timeout is effectively unlimited, so a regression that made
+# the CLI loop forever would hang the whole run. Fail such a test instead.
+set_tests_properties(
+    StorageEngine Parser CommandProcessor CLI Stress ${MINIREDIS_TESTS}
+    PROPERTIES TIMEOUT 60
+)

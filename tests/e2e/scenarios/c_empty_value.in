@@ -1,0 +1,4 @@
+SET empty 
+GET empty
+EXISTS empty
+EXIT

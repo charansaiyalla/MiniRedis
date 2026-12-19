@@ -1,0 +1,3 @@
+SET k v
+GET k
+SIZE

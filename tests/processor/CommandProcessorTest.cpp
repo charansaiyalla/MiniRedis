@@ -9,6 +9,7 @@
 #include "parser/Parser.hpp"
 #include "storage/StorageEngine.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <exception>
 #include <functional>
@@ -303,6 +304,107 @@ void storageIsSharedThroughInjectedEngine()
     CHECK(isSuccess(first.execute({CommandType::EXISTS, {"shared"}}), "0"));
 }
 
+// --- Phase 13: behaviour tests ----------------------------------------------
+
+void invalidEnumValueIsRejected()
+{
+    StorageEngine storage;
+    storage.set("a", "1");
+    CommandProcessor processor(storage);
+
+    // An enum class has a fixed underlying type (int), so 99 and -1 are valid
+    // values of CommandType that name no enumerator. This simulates a
+    // corrupted or future Command reaching the processor.
+    const CommandResult none = processor.execute({static_cast<CommandType>(99), {}});
+    CHECK(none.status == CommandStatus::ERROR);
+    CHECK(none.message == "Unknown command type.");
+    CHECK(processor.execute({static_cast<CommandType>(99), {"a"}}).status == CommandStatus::ERROR);
+    CHECK(processor.execute({static_cast<CommandType>(-1), {"a", "b"}}).status ==
+          CommandStatus::ERROR);
+
+    CHECK(storage.size() == 1);
+    CHECK(storage.get("a") == "1");
+}
+
+void exactResultMessages()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+
+    CHECK(processor.execute({CommandType::EXIT, {}}).message == "Exiting MiniRedis.");
+    CHECK(processor.execute({CommandType::GET, {}}).message ==
+          "Wrong number of arguments for GET: expected 1, got 0.");
+    CHECK(processor.execute({CommandType::SET, {"k"}}).message ==
+          "Wrong number of arguments for SET: expected 2, got 1.");
+    CHECK(processor.execute({CommandType::DELETE, {""}}).message ==
+          "DELETE requires a non-empty key.");
+
+    const std::string help = processor.execute({CommandType::HELP, {}}).message;
+    CHECK(help.starts_with("Available commands"));
+    // One header line plus one line per command; no trailing newline (the
+    // CLI adds the final newline when it prints the message).
+    CHECK(std::count(help.begin(), help.end(), '\n') == 8);
+    CHECK(!help.ends_with("\n"));
+}
+
+void argumentCountCheckedBeforeEmptyKey()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    // A command with both problems reports the argument count, which is the
+    // more fundamental structural error.
+    CHECK(processor.execute({CommandType::SET, {""}}).message ==
+          "Wrong number of arguments for SET: expected 2, got 1.");
+    CHECK(processor.execute({CommandType::GET, {"", ""}}).message ==
+          "Wrong number of arguments for GET: expected 1, got 2.");
+    CHECK(storage.size() == 0);
+}
+
+void briefCommandSequence()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+
+    CHECK(isSuccess(processor.execute({CommandType::SET, {"name", "MiniRedis"}}), "OK"));
+    CHECK(storage.get("name") == "MiniRedis");
+    CHECK(isSuccess(processor.execute({CommandType::GET, {"name"}}), "MiniRedis"));
+    CHECK(isSuccess(processor.execute({CommandType::EXISTS, {"name"}}), "1"));
+    CHECK(isSuccess(processor.execute({CommandType::DELETE, {"name"}}), "1"));
+    CHECK(!storage.exists("name"));
+    CHECK(isSuccess(processor.execute({CommandType::GET, {"name"}}), "(nil)"));
+    CHECK(isSuccess(processor.execute({CommandType::SIZE, {}}), "0"));
+    CHECK(isSuccess(processor.execute({CommandType::CLEAR, {}}), "OK"));
+    CHECK(storage.size() == 0);
+}
+
+void setEmptyValueCountsAsEntry()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    CHECK(isSuccess(processor.execute({CommandType::SET, {"k", ""}}), "OK"));
+    CHECK(isSuccess(processor.execute({CommandType::SIZE, {}}), "1"));
+    CHECK(isSuccess(processor.execute({CommandType::EXISTS, {"k"}}), "1"));
+    CHECK(isSuccess(processor.execute({CommandType::DELETE, {"k"}}), "1"));
+    CHECK(isSuccess(processor.execute({CommandType::SIZE, {}}), "0"));
+}
+
+void valuesPassThroughUnchanged()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    const std::vector<std::string> values = {
+        std::string("a\0b", 3), "trailing\r", "  padded  ", "\t\ttabs", std::string(1024 * 1024, 'x'),
+    };
+    const std::string nulKey("k\0ey", 4);
+    for (const std::string& value : values) {
+        CHECK(isSuccess(processor.execute({CommandType::SET, {nulKey, value}}), "OK"));
+        const CommandResult result = processor.execute({CommandType::GET, {nulKey}});
+        CHECK(result.status == CommandStatus::SUCCESS);
+        CHECK(result.message.size() == value.size() && result.message == value);
+    }
+    CHECK(storage.size() == 1);
+}
+
 } // namespace
 
 int main()
@@ -329,6 +431,12 @@ int main()
         {"empty keys are rejected safely", emptyKeysRejectedSafely},
         {"commands work correctly in sequence", commandsWorkInSequence},
         {"storage is shared through the injected engine", storageIsSharedThroughInjectedEngine},
+        {"invalid enum value is rejected", invalidEnumValueIsRejected},
+        {"exact result messages", exactResultMessages},
+        {"argument count checked before empty key", argumentCountCheckedBeforeEmptyKey},
+        {"brief command sequence", briefCommandSequence},
+        {"SET with empty value counts as an entry", setEmptyValueCountsAsEntry},
+        {"values pass through unchanged", valuesPassThroughUnchanged},
     };
 
     std::size_t failedTests = 0;

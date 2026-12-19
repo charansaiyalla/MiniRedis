@@ -1,0 +1,6 @@
+SET keep 1
+EXIT
+SET lost 2
+GET keep
+CLEAR
+HELP

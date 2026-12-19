@@ -234,6 +234,128 @@ void valuesWithSpecialCharacters()
     CHECK(isCommand(parse("GET user:42@x"), CommandType::GET, {"user:42@x"}));
 }
 
+// --- Phase 13: boundary and invalid-input tests -----------------------------
+
+void setValueKeepsWhitespaceAfterSeparator()
+{
+    // Contract: the first whitespace character after the key separates key
+    // and value; everything after it, including more whitespace, is value.
+    CHECK(isCommand(parse("SET k  hello"), CommandType::SET, {"k", " hello"}));
+    CHECK(isCommand(parse("SET k \t x"), CommandType::SET, {"k", "\t x"}));
+    CHECK(isCommand(parse("SET k   "), CommandType::SET, {"k", "  "}));
+}
+
+void tabsAsSeparatorsAndInValues()
+{
+    CHECK(isCommand(parse("SET\tk\tv"), CommandType::SET, {"k", "v"}));
+    CHECK(isCommand(parse("SET k a\tb\t"), CommandType::SET, {"k", "a\tb\t"}));
+    CHECK(isCommand(parse("GET\tname\t"), CommandType::GET, {"name"}));
+    CHECK(isCommand(parse("\tEXISTS\t\tname"), CommandType::EXISTS, {"name"}));
+}
+
+void trailingWhitespaceOnEveryCommand()
+{
+    const std::string tail = " \t ";
+    CHECK(isCommand(parse("GET k" + tail), CommandType::GET, {"k"}));
+    CHECK(isCommand(parse("DELETE k" + tail), CommandType::DELETE, {"k"}));
+    CHECK(isCommand(parse("EXISTS k" + tail), CommandType::EXISTS, {"k"}));
+    CHECK(isCommand(parse("SIZE" + tail), CommandType::SIZE, {}));
+    CHECK(isCommand(parse("CLEAR" + tail), CommandType::CLEAR, {}));
+    CHECK(isCommand(parse("HELP" + tail), CommandType::HELP, {}));
+    CHECK(isCommand(parse("EXIT" + tail), CommandType::EXIT, {}));
+    // For SET, trailing whitespace is part of the value.
+    CHECK(isCommand(parse("SET k v" + tail), CommandType::SET, {"k", "v" + tail}));
+}
+
+void unusualCapitalisation()
+{
+    CHECK(isCommand(parse("sEt k v"), CommandType::SET, {"k", "v"}));
+    CHECK(isCommand(parse("GeT k"), CommandType::GET, {"k"}));
+    CHECK(isCommand(parse("DeLeTe k"), CommandType::DELETE, {"k"}));
+    CHECK(isCommand(parse("eXiStS k"), CommandType::EXISTS, {"k"}));
+    CHECK(isCommand(parse("sIzE"), CommandType::SIZE, {}));
+    CHECK(isCommand(parse("cLeAr"), CommandType::CLEAR, {}));
+    CHECK(isCommand(parse("hElP"), CommandType::HELP, {}));
+    CHECK(isCommand(parse("ExIT"), CommandType::EXIT, {}));
+}
+
+void otherWhitespaceCharacters()
+{
+    // Every std::isspace character separates tokens, not just space and tab.
+    CHECK(isCommand(parse("GET\vname"), CommandType::GET, {"name"}));
+    CHECK(isCommand(parse("GET\fname"), CommandType::GET, {"name"}));
+    CHECK(isCommand(parse("\v\fSIZE"), CommandType::SIZE, {}));
+    CHECK(isError(parse("\v\f\r\n"), {"Empty"}));
+}
+
+void carriageReturnWhenCalledDirectly()
+{
+    // The Parser does not strip '\r' itself; the CLI removes it first.
+    // Called directly, '\r' is ordinary whitespace for token commands...
+    CHECK(isCommand(parse("GET name\r"), CommandType::GET, {"name"}));
+    CHECK(isCommand(parse("SIZE\r"), CommandType::SIZE, {}));
+    // ...while SET keeps its value byte-for-byte, so '\r' stays in the value,
+    CHECK(isCommand(parse("SET k v\r"), CommandType::SET, {"k", "v\r"}));
+    // or acts as the key/value separator, giving an empty value.
+    CHECK(isCommand(parse("SET k\r"), CommandType::SET, {"k", ""}));
+}
+
+void embeddedNulCharacters()
+{
+    const std::string nulValue("a\0b", 3);
+    CHECK(isCommand(parse("SET k " + nulValue), CommandType::SET, {"k", nulValue}));
+    const std::string nulKey("x\0y", 3);
+    CHECK(isCommand(parse("GET " + nulKey), CommandType::GET, {nulKey}));
+    // NUL is not whitespace: a NUL-only line is an unknown command, not blank.
+    CHECK(isError(parse(std::string(1, '\0')), {"Unknown command"}));
+}
+
+void veryLongInput()
+{
+    const std::string longValue(1024 * 1024, 'v');
+    CHECK(isCommand(parse("SET k " + longValue), CommandType::SET, {"k", longValue}));
+
+    const std::string longKey(64 * 1024, 'k');
+    CHECK(isCommand(parse("GET " + longKey), CommandType::GET, {longKey}));
+
+    std::string manyArguments = "GET";
+    for (int i = 0; i < 10000; ++i) {
+        manyArguments += " a";
+    }
+    CHECK(isError(parse(manyArguments), {"GET", "expected 1", "got 10000"}));
+
+    CHECK(isError(parse(std::string(100000, 'X')), {"Unknown command"}));
+    CHECK(isError(parse(std::string(100000, ' ')), {"Empty"}));
+}
+
+void keysNamedLikeCommands()
+{
+    CHECK(isCommand(parse("GET GET"), CommandType::GET, {"GET"}));
+    CHECK(isCommand(parse("SET SET SET"), CommandType::SET, {"SET", "SET"}));
+    CHECK(isCommand(parse("DELETE exit"), CommandType::DELETE, {"exit"}));
+    CHECK(isCommand(parse("set help HELP me"), CommandType::SET, {"help", "HELP me"}));
+}
+
+void malformedInputNeverThrows()
+{
+    const Parser parser;
+    const std::vector<std::string> inputs = {
+        "", " ", "\t\n", "???", "SET", "SET ", "GET a b c", "\xFF\xFE", "\x01\x02",
+        "SIZE SIZE", std::string(3, '\0'), "EXIT EXIT", "S E T", "DEL name", "123", "-", ";",
+    };
+    for (const std::string& input : inputs) {
+        bool threw = false;
+        ParseResult result = ParseError{"not parsed"};
+        try {
+            result = parser.parse(input);
+        } catch (...) {
+            threw = true;
+        }
+        CHECK(!threw);
+        CHECK(isError(result));
+    }
+}
+
 } // namespace
 
 int main()
@@ -263,6 +385,16 @@ int main()
         {"empty input", emptyInput},
         {"whitespace-only input", whitespaceOnlyInput},
         {"values containing special characters", valuesWithSpecialCharacters},
+        {"SET value keeps whitespace after separator", setValueKeepsWhitespaceAfterSeparator},
+        {"tabs as separators and in values", tabsAsSeparatorsAndInValues},
+        {"trailing whitespace on every command", trailingWhitespaceOnEveryCommand},
+        {"unusual capitalisation", unusualCapitalisation},
+        {"other whitespace characters", otherWhitespaceCharacters},
+        {"carriage return when called directly", carriageReturnWhenCalledDirectly},
+        {"embedded NUL characters", embeddedNulCharacters},
+        {"very long input", veryLongInput},
+        {"keys named like commands", keysNamedLikeCommands},
+        {"malformed input never throws", malformedInputNeverThrows},
     };
 
     std::size_t failedTests = 0;

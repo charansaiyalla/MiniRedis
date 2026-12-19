@@ -1,0 +1,9 @@
+MiniRedis - In-Memory Key-Value Store
+Type HELP for available commands.
+miniredis> OK
+miniredis> MiniRedis
+miniredis> OK
+miniredis> 
+miniredis> 1
+miniredis> miniredis> 2
+miniredis> Exiting MiniRedis.

@@ -1,0 +1,5 @@
+SET language C++
+SET language Java
+GET language
+SIZE
+EXIT

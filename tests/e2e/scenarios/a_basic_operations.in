@@ -1,0 +1,7 @@
+SET name MiniRedis
+GET name
+EXISTS name
+SIZE
+DELETE name
+GET name
+EXIT

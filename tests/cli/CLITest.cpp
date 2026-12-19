@@ -16,6 +16,7 @@
 #include <functional>
 #include <iostream>
 #include <sstream>
+#include <streambuf>
 #include <string>
 #include <utility>
 #include <vector>
@@ -264,6 +265,227 @@ void windowsCrlfInput()
     CHECK(other.storage.size() == 0);
 }
 
+// --- Phase 13: integration tests --------------------------------------------
+
+// Output buffer that keeps written text "pending" until the stream is
+// flushed, so a test can see exactly what an interactive user would have
+// seen on screen at any moment.
+class FlushRecordingBuf : public std::streambuf {
+public:
+    [[nodiscard]] const std::string& flushed() const { return flushed_; }
+
+protected:
+    int_type overflow(int_type ch) override
+    {
+        if (!traits_type::eq_int_type(ch, traits_type::eof())) {
+            pending_ += traits_type::to_char_type(ch);
+        }
+        return traits_type::not_eof(ch);
+    }
+
+    std::streamsize xsputn(const char* text, std::streamsize count) override
+    {
+        pending_.append(text, static_cast<std::size_t>(count));
+        return count;
+    }
+
+    int sync() override
+    {
+        flushed_ += pending_;
+        pending_.clear();
+        return 0;
+    }
+
+private:
+    std::string pending_;
+    std::string flushed_;
+};
+
+// Input buffer that supplies one line per refill and, every time the reader
+// needs more input (i.e. would block on a real terminal), records what had
+// been flushed to the output at that moment.
+class LineByLineInputBuf : public std::streambuf {
+public:
+    LineByLineInputBuf(std::vector<std::string> lines, const FlushRecordingBuf& output)
+        : lines_(std::move(lines)), output_(output)
+    {
+    }
+
+    [[nodiscard]] const std::vector<std::string>& visibleAtEachRead() const { return snapshots_; }
+
+protected:
+    int_type underflow() override
+    {
+        if (gptr() < egptr()) {
+            return traits_type::to_int_type(*gptr());
+        }
+        snapshots_.push_back(output_.flushed());
+        if (next_ >= lines_.size()) {
+            return traits_type::eof();
+        }
+        current_ = lines_[next_++];
+        setg(current_.data(), current_.data(), current_.data() + current_.size());
+        return traits_type::to_int_type(*gptr());
+    }
+
+private:
+    std::vector<std::string> lines_;
+    const FlushRecordingBuf& output_;
+    std::size_t next_ = 0;
+    std::string current_;
+    std::vector<std::string> snapshots_;
+};
+
+// Swaps a standard stream's buffer for the lifetime of the guard.
+class StreamBufferSwap {
+public:
+    StreamBufferSwap(std::ios& stream, std::streambuf* replacement)
+        : stream_(stream), original_(stream.rdbuf(replacement))
+    {
+    }
+    ~StreamBufferSwap() { stream_.rdbuf(original_); }
+    StreamBufferSwap(const StreamBufferSwap&) = delete;
+    StreamBufferSwap& operator=(const StreamBufferSwap&) = delete;
+
+private:
+    std::ios& stream_;
+    std::streambuf* original_;
+};
+
+void promptFlushedBeforeEachRead()
+{
+    Session session;
+    FlushRecordingBuf outputBuffer;
+    LineByLineInputBuf inputBuffer({"SET a 1\n", "GET a\n", "\n", "SIZE\n"}, outputBuffer);
+    std::ostream out(&outputBuffer);
+    std::istream in(&inputBuffer);
+
+    CLI cli(session.parser, session.processor, in, out);
+    cli.run();
+
+    // 4 lines + the final EOF read: every time the CLI waited for input, the
+    // prompt had already been flushed to the screen.
+    const auto& snapshots = inputBuffer.visibleAtEachRead();
+    CHECK(snapshots.size() >= 5);
+    for (std::size_t i = 0; i < snapshots.size(); ++i) {
+        CHECK(snapshots[i].ends_with(kPrompt));
+    }
+    CHECK(!snapshots.empty() && snapshots.front() == kBanner + kPrompt);
+    CHECK(session.storage.get("a") == "1");
+}
+
+void inputStreamAlreadyFailed()
+{
+    Session session;
+    std::istringstream in("SET a 1\n");
+    in.setstate(std::ios::failbit);
+    std::ostringstream out;
+    CLI cli(session.parser, session.processor, in, out);
+    cli.run(); // must return instead of looping
+    CHECK(out.str() == kBanner + kEofTail);
+    CHECK(session.storage.size() == 0);
+}
+
+void usesOnlyInjectedStreams()
+{
+    Session session;
+    std::istringstream fakeCin("SET stolen 1\n");
+    std::ostringstream fakeCout;
+    std::ostringstream fakeCerr;
+    std::string output;
+    {
+        // While the CLI runs, the global streams point at sentinels: any use
+        // of std::cin / std::cout / std::cerr by the CLI would show up here.
+        const StreamBufferSwap cinSwap(std::cin, fakeCin.rdbuf());
+        const StreamBufferSwap coutSwap(std::cout, fakeCout.rdbuf());
+        const StreamBufferSwap cerrSwap(std::cerr, fakeCerr.rdbuf());
+        output = session.run("SET a 1\n");
+    }
+    CHECK(output == transcript({"OK\n"}));
+    CHECK(fakeCout.str().empty());
+    CHECK(fakeCerr.str().empty());
+    CHECK(fakeCin.tellg() == 0); // nothing was read from std::cin
+    CHECK(!session.storage.exists("stolen"));
+}
+
+void crlfEdgeCases()
+{
+    Session session;
+    const std::string output = session.run(
+        "SET name Mini\r\n"   // normal CRLF line
+        "GET name  \r\n"      // trailing spaces before CRLF
+        "\r\r\n"              // only one '\r' is stripped; the other is blank
+        "SET k\r\n"           // after stripping: "SET k" -> missing value
+        "SET e \r\n"          // after stripping: "SET e " -> empty value
+        "GET e\r\n"
+        "SET d v\r\r\n"       // only one '\r' is stripped; one stays in value
+        "GET d\r\n");
+    std::string expected = kBanner;
+    expected += kPrompt + "OK\n";
+    expected += kPrompt + "Mini\n";
+    expected += kPrompt;
+    expected += kPrompt + "Error: SET requires a value after the key. Usage: SET key value\n";
+    expected += kPrompt + "OK\n";
+    expected += kPrompt + "\n";
+    expected += kPrompt + "OK\n";
+    expected += kPrompt + "v\r\n";
+    expected += kEofTail;
+    CHECK(output == expected);
+    CHECK(session.storage.get("name") == "Mini");
+    CHECK(session.storage.get("e") == "");
+    CHECK(!session.storage.exists("k"));
+    CHECK(session.storage.get("d") == "v\r");
+}
+
+void helpPrintedVerbatim()
+{
+    Session session;
+    StorageEngine scratch;
+    CommandProcessor reference(scratch);
+    const std::string helpText = reference.execute({miniredis::parser::CommandType::HELP, {}}).message;
+    CHECK(session.run("HELP\n") == transcript({helpText + "\n"}));
+}
+
+void repeatedInvalidCommandsThenRecovery()
+{
+    Session session;
+    session.storage.set("x", "1");
+    const std::vector<std::string> invalid = {"BOGUS", "GET", "SET", "SET only-key",
+                                              "DELETE a b", "SIZE now", "EXIT please"};
+    std::string input;
+    for (int round = 0; round < 30; ++round) {
+        for (const std::string& line : invalid) {
+            input += line + "\n";
+        }
+    }
+    input += "GET x\nSET y 2\nSIZE\n";
+
+    const std::string output = session.run(input);
+    std::size_t errorCount = 0;
+    for (std::size_t pos = output.find("Error: "); pos != std::string::npos;
+         pos = output.find("Error: ", pos + 1)) {
+        ++errorCount;
+    }
+    CHECK(errorCount == 30 * invalid.size());
+    CHECK(output.ends_with(kPrompt + "1\n" + kPrompt + "OK\n" + kPrompt + "2\n" + kEofTail));
+    CHECK(session.storage.get("x") == "1");
+    CHECK(session.storage.get("y") == "2");
+    CHECK(session.storage.size() == 2);
+}
+
+void exitAfterErrors()
+{
+    Session session;
+    const std::string output = session.run("BAD\nGET\nEXIT\nSET a 1\n");
+    CHECK(output == transcript({
+                        "Error: Unknown command 'BAD'. Type HELP for a list of commands.\n",
+                        "Error: Wrong number of arguments for GET: expected 1, got 0. Usage: GET key\n",
+                        "Exiting MiniRedis.\n",
+                    },
+                    ""));
+    CHECK(session.storage.size() == 0);
+}
+
 } // namespace
 
 int main()
@@ -283,6 +505,13 @@ int main()
         {"EXIT stops processing subsequent commands", exitStopsProcessing},
         {"EOF terminates gracefully", eofTerminatesGracefully},
         {"Windows-style CRLF input", windowsCrlfInput},
+        {"prompt flushed before each read", promptFlushedBeforeEachRead},
+        {"input stream already failed", inputStreamAlreadyFailed},
+        {"uses only injected streams", usesOnlyInjectedStreams},
+        {"CRLF edge cases", crlfEdgeCases},
+        {"HELP printed verbatim", helpPrintedVerbatim},
+        {"repeated invalid commands then recovery", repeatedInvalidCommandsThenRecovery},
+        {"EXIT after errors", exitAfterErrors},
     };
 
     std::size_t failedTests = 0;

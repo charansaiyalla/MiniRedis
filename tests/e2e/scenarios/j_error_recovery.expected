@@ -1,0 +1,14 @@
+MiniRedis - In-Memory Key-Value Store
+Type HELP for available commands.
+miniredis> Error: Unknown command 'INVALID'. Type HELP for a list of commands.
+miniredis> Error: Unknown command 'INVALID'. Type HELP for a list of commands.
+miniredis> Error: Wrong number of arguments for GET: expected 1, got 0. Usage: GET key
+miniredis> Error: SET requires a key and a value. Usage: SET key value
+miniredis> Error: SET requires a value after the key. Usage: SET key value
+miniredis> OK
+miniredis> Error: Unknown command 'nope'. Type HELP for a list of commands.
+miniredis> 1
+miniredis> Error: Wrong number of arguments for DELETE: expected 1, got 2. Usage: DELETE key
+miniredis> 1
+miniredis> miniredis> miniredis> 1
+miniredis> Exiting MiniRedis.
