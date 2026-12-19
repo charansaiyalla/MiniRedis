@@ -1,0 +1,42 @@
+#pragma once
+
+#include <string>
+
+#include "parser/Parser.hpp"
+#include "storage/StorageEngine.hpp"
+
+namespace miniredis::processor {
+
+// Outcome category of an executed command.
+//   SUCCESS - the command ran; message holds its reply.
+//   ERROR   - the command was rejected; message explains why.
+//   EXIT    - the user asked to quit; the caller should stop its loop.
+enum class CommandStatus {
+    SUCCESS,
+    ERROR,
+    EXIT,
+};
+
+struct CommandResult {
+    CommandStatus status;
+    std::string message;
+};
+
+// Executes parsed commands against a StorageEngine and reports the outcome.
+//
+// Performs no I/O and never parses raw text. Commands are validated
+// defensively (argument counts, empty keys) even though the Parser already
+// checks them, so a malformed Command yields an ERROR result instead of
+// undefined behaviour or an escaping exception.
+class CommandProcessor {
+public:
+    // storage must outlive this processor; it is referenced, not owned.
+    explicit CommandProcessor(miniredis::storage::StorageEngine& storage);
+
+    [[nodiscard]] CommandResult execute(const miniredis::parser::Command& command);
+
+private:
+    miniredis::storage::StorageEngine& storage_;
+};
+
+} // namespace miniredis::processor

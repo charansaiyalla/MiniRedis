@@ -40,6 +40,7 @@ endif()
 add_library(
     miniredis_core STATIC
     src/parser/Parser.cpp
+    src/processor/CommandProcessor.cpp
     src/storage/StorageEngine.cpp
 )
 
@@ -80,3 +81,12 @@ add_executable(
 target_link_libraries(parser_tests PRIVATE miniredis_core miniredis_warnings)
 
 add_test(NAME Parser COMMAND parser_tests)
+
+add_executable(
+    command_processor_tests
+    tests/processor/CommandProcessorTest.cpp
+)
+
+target_link_libraries(command_processor_tests PRIVATE miniredis_core miniredis_warnings)
+
+add_test(NAME CommandProcessor COMMAND command_processor_tests)
