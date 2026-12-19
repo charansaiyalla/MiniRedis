@@ -131,6 +131,7 @@ Short commands, median ns per command (runs 1 and 2):
 - For short commands, parsing costs about as much as executing.
 - `CLI::run` over string streams adds about 130–150 ns per command over parse + execute. That covers reading the line, writing the prompt and the response, and the flush call on a string stream, which is cheap.
 - **The real executable spends about 5.2 µs per command, over 20× the in-process cost.** The difference is console I/O through `std::cin`/`std::cout`. In the default configuration, those are synchronised with C stdio, and `std::cout` is flushed after every prompt. [bottleneck_analysis.md](bottleneck_analysis.md) quantifies this.
+  - *Update after Phase 14:* this figure is the baseline. Since the console I/O change in `main.cpp`, the real executable takes about 3.0 µs per command on the same machine ([comparison.md](benchmark_results/comparison.md#5-console-io-option-b)).
 - For large values, parsing and execution scale with the value size because of copies. `parser_set` with a 4 KiB value makes 5 allocations and requests 8,292 bytes; `processor_get` makes 2 allocations and requests 8,194 bytes. Both are twice what a single copy would need. See [bottleneck_analysis.md](bottleneck_analysis.md).
 
 ## 8. Summary
