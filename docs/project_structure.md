@@ -1,6 +1,6 @@
 # Project structure
 
-This tree shows every file tracked in the repository, except the 20 end-to-end scenario files (summarised), the web GUI's source files (summarised here, listed in [web_gui.md](web_gui.md#code-layout-web)) and the `.gitkeep` placeholders. Build directories are generated locally and ignored by Git.
+This tree shows every file tracked in the repository, except the 24 end-to-end scenario files (summarised), the web GUI's source files (summarised here, listed in [web_gui.md](web_gui.md#code-layout-web)) and the `.gitkeep` placeholders. Build directories are generated locally and ignored by Git.
 
 ```
 MiniRedis/
@@ -13,7 +13,8 @@ MiniRedis/
 │   └── MiniRedisServerDependencies.cmake   Pinned download of cpp-httplib and nlohmann/json
 ├── include/                        Public headers, one directory per module
 │   ├── cli/CLI.hpp
-│   ├── parser/Parser.hpp
+│   ├── parser/Parser.hpp            CommandType, Command, ParseError, Parser
+│   ├── parser/CommandTable.hpp      The 18 commands: name, argument rule, usage, summary
 │   ├── processor/CommandProcessor.hpp
 │   ├── storage/StorageEngine.hpp
 │   └── server/
@@ -23,6 +24,7 @@ MiniRedis/
 ├── src/                            Implementation, mirroring include/
 │   ├── cli/CLI.cpp
 │   ├── parser/Parser.cpp
+│   ├── parser/CommandTable.cpp
 │   ├── processor/CommandProcessor.cpp
 │   ├── storage/StorageEngine.cpp
 │   ├── server/
@@ -79,7 +81,7 @@ Several directories also contain an empty `.gitkeep` file: the four module direc
 
 | File | Purpose |
 |---|---|
-| `CMakeLists.txt` | Sets C++20; defines `miniredis_warnings` (shared warning flags), `miniredis_core`, `MiniRedis`, `miniredis_service`, the test executables and the ten E2E tests; with `MINIREDIS_BUILD_SERVER=ON` also `miniredis_http`, `MiniRedisServer` and `http_api_tests`; adds `benchmarks/` when the benchmark option is enabled. |
+| `CMakeLists.txt` | Sets C++20; defines `miniredis_warnings` (shared warning flags), `miniredis_core`, `MiniRedis`, `miniredis_service`, the test executables and the twelve E2E tests; with `MINIREDIS_BUILD_SERVER=ON` also `miniredis_http`, `MiniRedisServer` and `http_api_tests`; adds `benchmarks/` when the benchmark option is enabled. |
 | `Dockerfile`, `.dockerignore` | Two-stage Ubuntu image that builds and tests `MiniRedisServer` and runs it as an unprivileged user ([deployment.md](deployment.md)). |
 | `README.md` | Overview and quick start, with links into `docs/`. |
 | `.gitignore` | Ignores `build/`, `build-*/`, `cmake-build-*/`, `out/`, CMake/CTest output, editor folders, and compiled files (`*.exe`, `*.o`, `*.a`, `*.dll`, …). |

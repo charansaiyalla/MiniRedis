@@ -61,12 +61,12 @@ This document explains the main technical decisions visible in the code, and wha
 
 ## Data structures
 
-### `std::unordered_map<std::string, std::string>` for storage
-- **Decision:** the StorageEngine is a thin wrapper around one standard hash map.
+### `std::unordered_map<std::string, Entry>` for storage
+- **Decision:** the StorageEngine is a thin wrapper around one standard hash map from key to a private `Entry` (the value plus its version number, see [Entry versions](#entry-versions)).
 - **Reason:** a key-value store needs fast lookup by key. The order of keys is never needed, since no command lists or ranges over keys.
 - **Benefits:** average O(1) insert, lookup and erase, and a well-tested implementation. `insert_or_assign` and `contains` map directly onto `SET` and `EXISTS`.
 - **Limitations** (measured in [performance_analysis.md](performance_analysis.md)):
-  - One heap node per entry, about 100 bytes of overhead for short data.
+  - One heap node per entry, about 110 bytes of overhead for short data (about 100 before Step 2 added the 8-byte version).
   - Cache misses at large sizes.
   - Rehash pauses while growing.
   - Memory is not returned after deletion.
@@ -74,6 +74,32 @@ This document explains the main technical decisions visible in the code, and wha
   - `std::map`: ordered, O(log n), more overhead per node.
   - An open-addressing hash table: fewer cache misses, but custom code or a dependency.
   - These were rejected as unnecessary for the project's goals ([bottleneck_analysis.md](bottleneck_analysis.md), candidate 10); they were not benchmarked.
+
+### Entry versions
+- **Decision:** each stored entry is a private `Entry { std::string value; std::uint64_t version; }`. One counter per engine stamps every successful write with the next number (the first write gets 1). Reads and failed writes do not change it, `remove` and `clear` do not reset it, so a number is never reused within an engine.
+- **Reason:** later features need to know whether a key changed: optimistic checks in the style of Redis `WATCH`, change tracking, or a future persistence log. Recording it now costs little and is easy to test.
+- **Benefits:** a cheap, exact answer to "has this key been written since I last looked?". The rules are covered by unit tests (`StorageEngineTest.cpp`).
+- **Limitations:**
+  - No command shows or uses versions yet; they are reachable only through `StorageEngine::version()`.
+  - The node is 8 bytes larger (88 instead of 80 bytes), which raised the measured overhead for short entries from 102.8 to 110.8 bytes ([performance.md](performance.md#step-2-memory-re-measurement)).
+  - Versions are per engine and are lost on exit, like the data.
+- **Alternatives:** a timestamp (not unique and not monotonic across clock changes), or a per-key counter (cannot order writes to different keys).
+
+### One command table shared by parser, processor and help
+- **Decision:** `src/parser/CommandTable.cpp` lists every command once: name, `CommandType`, argument rule, usage and summary. The parser, the processor's validation, `HELP` and `COMMANDS` all read it.
+- **Reason:** before Step 2 the names, argument counts and help text lived in three places that had to be kept in step by hand. With 18 commands that would invite mistakes.
+- **Benefits:** HELP and COMMANDS cannot drift from what the parser accepts. A test checks that every `CommandType` has exactly one row and that every usage line parses.
+- **Limitations:** execution is still a `switch` in `CommandProcessor::execute`, so a new command needs an enum value, a row and a case. The compiler's `-Wswitch` warning (an error in the strict build) catches a missing case.
+
+### MSET values are single tokens
+- **Decision:** `MSET` splits its arguments on whitespace, so its values cannot contain spaces or be empty. `SET` keeps its rule that the rest of the line is the value.
+- **Reason:** a line-based syntax without quoting cannot tell where one multi-word value ends and the next key begins. Adding quoting would change how every existing command is parsed.
+- **Alternatives:** quoted strings (a larger parser change, possible future work), or the Redis protocol.
+
+### INCR and DECR on text values
+- **Decision:** values stay strings. `INCR`/`DECR` parse a strict signed 64-bit decimal (`std::from_chars`, whole string, optional `-`, no `+`, no spaces), check the addition against the limits before doing it, and store the result as text. A missing key counts as 0, as in Redis.
+- **Reason:** one value type keeps the engine simple, and checking first avoids signed-overflow undefined behaviour.
+- **Benefits:** a failed INCR or DECR changes nothing: not the value, not its version, not the counter.
 
 ### `std::vector<std::string>` for command arguments
 - **Decision:** `Command::arguments` is a vector holding exactly the command's operands.

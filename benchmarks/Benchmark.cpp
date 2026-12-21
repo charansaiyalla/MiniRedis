@@ -1022,18 +1022,24 @@ void sectionMemory()
         row("after destroying store");
     }
 
-    // Hash-table growth on a mirror map of the same type StorageEngine uses.
+    // Hash-table growth on a mirror map with the same node layout StorageEngine
+    // uses: a key mapped to its value plus a 64-bit version (StorageEngine::Entry
+    // is private, so it is mirrored here).
+    struct MirrorEntry {
+        std::string value;
+        std::uint64_t version = 0;
+    };
     const std::size_t target = g_config.quick ? 100'000 : 1'000'000;
-    std::cout << "\n### Hash-table growth (mirror `std::unordered_map<std::string, std::string>`, "
+    std::cout << "\n### Hash-table growth (mirror `std::unordered_map<std::string, Entry>`, Entry = value + 64-bit version, "
               << formatCount(target) << " `short` entries)\n\n"
               << "| Rehash # | Size when it happened | Buckets before | Buckets after |\n|---:|---:|---:|---:|\n";
     const Dataset d = makeDataset(target, kShort);
     {
-        std::unordered_map<std::string, std::string> mirror;
+        std::unordered_map<std::string, MirrorEntry> mirror;
         std::size_t rehashes = 0;
         std::size_t buckets = mirror.bucket_count();
         for (std::size_t i = 0; i < target; ++i) {
-            mirror.insert_or_assign(d.keys[i], d.values[i]);
+            mirror.insert_or_assign(d.keys[i], MirrorEntry{d.values[i], i + 1});
             if (mirror.bucket_count() != buckets) {
                 ++rehashes;
                 std::cout << "| " << rehashes << " | " << formatCount(mirror.size()) << " | "
@@ -1057,11 +1063,11 @@ void sectionMemory()
               << " entries into the mirror map with and without `reserve()`\n\n";
     printTableHeader();
     for (const bool reserved : {false, true}) {
-        std::unordered_map<std::string, std::string> mirror;
+        std::unordered_map<std::string, MirrorEntry> mirror;
         const Measurement m = measure(
             target, repsFor(target), kBatchSize,
             [&] {
-                mirror = std::unordered_map<std::string, std::string>{};
+                mirror = std::unordered_map<std::string, MirrorEntry>{};
                 if (reserved) {
                     mirror.reserve(target);
                 }
@@ -1069,7 +1075,7 @@ void sectionMemory()
             [&](std::size_t begin, std::size_t end) {
                 for (std::size_t i = begin; i < end; ++i) {
                     const std::size_t k = d.order[i];
-                    mirror.insert_or_assign(d.keys[k], d.values[k]);
+                    mirror.insert_or_assign(d.keys[k], MirrorEntry{d.values[k], i + 1});
                 }
             },
             [&] { return mirror.size() == target; });

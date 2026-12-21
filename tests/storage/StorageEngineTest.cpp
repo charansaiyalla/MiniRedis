@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 using miniredis::storage::StorageEngine;
@@ -546,6 +547,259 @@ void memoryEstimateTracksData()
     CHECK(store.memoryEstimate().dataBytes == 0);
     CHECK(store.memoryEstimate().estimatedBytes < large.estimatedBytes);
 }
+
+// --- Entry versions -------------------------------------------------------------------
+
+void newEntryGetsFirstVersion()
+{
+    StorageEngine store;
+    CHECK(!store.version("missing").has_value());
+    store.set("a", "1");
+    CHECK(store.version("a") == std::uint64_t{1});
+    CHECK(store.get("a") == "1");
+    CHECK_THROWS_AS((void)store.version(""), std::invalid_argument);
+}
+
+void everyWriteGetsANewerVersion()
+{
+    StorageEngine store;
+    store.set("a", "1");
+    store.set("b", "2");
+    CHECK(store.version("a") == std::uint64_t{1});
+    CHECK(store.version("b") == std::uint64_t{2});
+
+    // An update, even to the same value, gets the next version; other keys
+    // keep theirs.
+    store.set("a", "1");
+    CHECK(store.version("a") == std::uint64_t{3});
+    CHECK(store.version("b") == std::uint64_t{2});
+    CHECK(store.get("a") == "1");
+}
+
+void readsDoNotChangeVersions()
+{
+    StorageEngine store;
+    store.set("a", "x");
+    (void)store.get("a");
+    (void)store.exists("a");
+    (void)store.size();
+    (void)store.entries();
+    (void)store.memoryEstimate();
+    (void)store.get("missing");
+    CHECK(store.version("a") == std::uint64_t{1});
+    store.set("b", "y");
+    CHECK(store.version("b") == std::uint64_t{2}); // no number was used by the reads
+}
+
+void versionsAreNeverReused()
+{
+    StorageEngine store;
+    store.set("a", "1"); // 1
+    store.set("b", "2"); // 2
+    CHECK(store.remove("a"));
+    CHECK(!store.version("a").has_value());
+    store.set("a", "1"); // re-created: newer than anything before
+    CHECK(store.version("a") == std::uint64_t{3});
+
+    store.clear();
+    CHECK(!store.version("a").has_value());
+    store.set("a", "1"); // the counter survives clear()
+    CHECK(store.version("a") == std::uint64_t{4});
+}
+
+void failedWritesUseNoVersion()
+{
+    StorageEngine store;
+    store.set("text", "abc");                                      // 1
+    CHECK_THROWS_AS(store.set("", "v"), std::invalid_argument);
+    CHECK_THROWS_AS(store.setMany({{"k", "v"}, {"", "v"}}), std::invalid_argument);
+    (void)store.incrementBy("text", 1);                            // not an integer
+    store.set("big", "9223372036854775807");                       // 2
+    (void)store.incrementBy("big", 1);                             // overflow
+    store.set("c", "x");
+    CHECK(store.version("c") == std::uint64_t{3});
+    CHECK(store.version("big") == std::uint64_t{2});
+}
+
+void independentStoresHaveIndependentVersions()
+{
+    StorageEngine first;
+    StorageEngine second;
+    first.set("a", "1");
+    first.set("a", "2");
+    second.set("a", "1");
+    CHECK(first.version("a") == std::uint64_t{2});
+    CHECK(second.version("a") == std::uint64_t{1});
+}
+
+// --- incrementBy ----------------------------------------------------------------------
+
+using miniredis::storage::IncrementError;
+using miniredis::storage::IncrementResult;
+
+bool isValue(const IncrementResult& result, std::int64_t expected)
+{
+    const auto* value = std::get_if<std::int64_t>(&result);
+    return value != nullptr && *value == expected;
+}
+
+bool isError(const IncrementResult& result, IncrementError expected)
+{
+    const auto* error = std::get_if<IncrementError>(&result);
+    return error != nullptr && *error == expected;
+}
+
+void incrementExistingInteger()
+{
+    StorageEngine store;
+    store.set("page:views", "100");
+    CHECK(isValue(store.incrementBy("page:views", 1), 101));
+    CHECK(store.get("page:views") == "101");
+    CHECK(store.version("page:views") == std::uint64_t{2});
+}
+
+void decrementExistingInteger()
+{
+    StorageEngine store;
+    store.set("counter", "10");
+    CHECK(isValue(store.incrementBy("counter", -1), 9));
+    CHECK(store.get("counter") == "9");
+    store.set("zero", "0");
+    CHECK(isValue(store.incrementBy("zero", -1), -1));
+    CHECK(store.get("zero") == "-1");
+}
+
+void incrementOrDecrementMissingKey()
+{
+    StorageEngine store;
+    CHECK(isValue(store.incrementBy("up", 1), 1));
+    CHECK(store.get("up") == "1");
+    CHECK(isValue(store.incrementBy("down", -1), -1));
+    CHECK(store.get("down") == "-1");
+    CHECK(store.size() == 2);
+    CHECK(store.version("up") == std::uint64_t{1});
+    CHECK(store.version("down") == std::uint64_t{2});
+}
+
+void acceptedIntegerFormats()
+{
+    StorageEngine store;
+    store.set("neg", "-5");
+    CHECK(isValue(store.incrementBy("neg", 1), -4));
+    store.set("zeros", "007"); // leading zeros accepted, result is canonical
+    CHECK(isValue(store.incrementBy("zeros", 1), 8));
+    CHECK(store.get("zeros") == "8");
+    store.set("negzero", "-0");
+    CHECK(isValue(store.incrementBy("negzero", 1), 1));
+}
+
+void rejectsNonIntegers()
+{
+    StorageEngine store;
+    for (const std::string bad : {"", "abc", "12abc", "1.5", "+5", " 5", "5 ", "-", "1e3", "0x10", "--1"}) {
+        store.set("k", bad);
+        CHECK(isError(store.incrementBy("k", 1), IncrementError::NotAnInteger));
+        CHECK(isError(store.incrementBy("k", -1), IncrementError::NotAnInteger));
+        CHECK(store.get("k") == bad); // unchanged
+    }
+    // Out of the std::int64_t range is not a (supported) integer either.
+    store.set("huge", "9223372036854775808");
+    CHECK(isError(store.incrementBy("huge", -1), IncrementError::NotAnInteger));
+    CHECK(store.get("huge") == "9223372036854775808");
+}
+
+void detectsOverflowAndUnderflow()
+{
+    StorageEngine store;
+    store.set("max", "9223372036854775807");
+    CHECK(isError(store.incrementBy("max", 1), IncrementError::Overflow));
+    CHECK(store.get("max") == "9223372036854775807");
+    CHECK(isValue(store.incrementBy("max", -1), 9223372036854775806));
+
+    store.set("min", "-9223372036854775808");
+    CHECK(isError(store.incrementBy("min", -1), IncrementError::Overflow));
+    CHECK(store.get("min") == "-9223372036854775808");
+    CHECK(isValue(store.incrementBy("min", 1), -9223372036854775807));
+
+    store.set("nearMax", "9223372036854775806");
+    CHECK(isValue(store.incrementBy("nearMax", 1), 9223372036854775807));
+    CHECK(store.get("nearMax") == "9223372036854775807");
+}
+
+void incrementRejectsEmptyKey()
+{
+    StorageEngine store;
+    CHECK_THROWS_AS((void)store.incrementBy("", 1), std::invalid_argument);
+    CHECK(store.size() == 0);
+}
+
+void repeatedIncrementsMatchModel()
+{
+    StorageEngine store;
+    std::int64_t model = 0;
+    for (int i = 0; i < 1000; ++i) {
+        const std::int64_t delta = (i % 3 == 0) ? -1 : 1;
+        model += delta;
+        CHECK(isValue(store.incrementBy("n", delta), model));
+    }
+    CHECK(store.get("n") == std::to_string(model));
+    CHECK(store.version("n") == std::uint64_t{1000});
+}
+
+// --- setMany --------------------------------------------------------------------------
+
+void setManyInsertsAndUpdates()
+{
+    StorageEngine store;
+    store.set("user:101", "old");
+    store.setMany({{"user:101", "Arjun"}, {"user:102", "Rahul"}, {"empty", ""}});
+    CHECK(store.size() == 3);
+    CHECK(store.get("user:101") == "Arjun");
+    CHECK(store.get("user:102") == "Rahul");
+    CHECK(store.get("empty") == "");
+    // One version per pair, in order.
+    CHECK(store.version("user:101") == std::uint64_t{2});
+    CHECK(store.version("user:102") == std::uint64_t{3});
+    CHECK(store.version("empty") == std::uint64_t{4});
+}
+
+void setManyLastDuplicateWins()
+{
+    StorageEngine store;
+    store.setMany({{"k", "first"}, {"other", "x"}, {"k", "last"}});
+    CHECK(store.size() == 2);
+    CHECK(store.get("k") == "last");
+    CHECK(store.version("k") == std::uint64_t{3});
+}
+
+void setManyRejectsWholeBatch()
+{
+    StorageEngine store;
+    store.set("keep", "original");
+    CHECK_THROWS_AS(store.setMany({{"keep", "changed"}, {"new", "v"}, {"", "bad"}}), std::invalid_argument);
+    // Nothing from the batch was written, even the pairs before the bad key.
+    CHECK(store.get("keep") == "original");
+    CHECK(!store.exists("new"));
+    CHECK(store.size() == 1);
+}
+
+void setManyEmptyAndLarge()
+{
+    StorageEngine store;
+    store.setMany({});
+    CHECK(store.size() == 0);
+
+    std::vector<std::pair<std::string, std::string>> pairs;
+    for (int i = 0; i < 10'000; ++i) {
+        pairs.emplace_back("key" + std::to_string(i), std::string(static_cast<std::size_t>(i % 50), 'v'));
+    }
+    pairs.emplace_back("big", std::string(1 << 20, 'x'));
+    store.setMany(pairs);
+    CHECK(store.size() == 10'001);
+    CHECK(store.get("key9999") == std::string(9999 % 50, 'v'));
+    CHECK(store.get("big") == std::string(1 << 20, 'x'));
+}
+
 } // namespace
 
 int main()
@@ -580,6 +834,24 @@ int main()
         {"entries are independent copies", entriesAreIndependentCopies},
         {"entries follow delete and clear", entriesFollowDeleteAndClear},
         {"memory estimate tracks stored data", memoryEstimateTracksData},
+        {"new entry gets the first version", newEntryGetsFirstVersion},
+        {"every write gets a newer version", everyWriteGetsANewerVersion},
+        {"reads do not change versions", readsDoNotChangeVersions},
+        {"versions are never reused", versionsAreNeverReused},
+        {"failed writes use no version", failedWritesUseNoVersion},
+        {"independent stores have independent versions", independentStoresHaveIndependentVersions},
+        {"increment an existing integer", incrementExistingInteger},
+        {"decrement an existing integer", decrementExistingInteger},
+        {"increment or decrement a missing key", incrementOrDecrementMissingKey},
+        {"accepted integer formats", acceptedIntegerFormats},
+        {"non-integers are rejected unchanged", rejectsNonIntegers},
+        {"overflow and underflow are detected", detectsOverflowAndUnderflow},
+        {"increment rejects an empty key", incrementRejectsEmptyKey},
+        {"repeated increments match a model", repeatedIncrementsMatchModel},
+        {"setMany inserts and updates", setManyInsertsAndUpdates},
+        {"setMany: last duplicate wins", setManyLastDuplicateWins},
+        {"setMany rejects the whole batch", setManyRejectsWholeBatch},
+        {"setMany with no pairs and many pairs", setManyEmptyAndLarge},
     };
 
     std::size_t failedTests = 0;

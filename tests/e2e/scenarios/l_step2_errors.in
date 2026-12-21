@@ -1,0 +1,23 @@
+PING extra
+INCR
+MSET onlykey
+MSET a 1 b
+MSET greeting hello world
+MGET
+SET name MiniRedis
+INCR name
+DECR name
+GET name
+SET max 9223372036854775807
+INCR max
+GET max
+SET min -9223372036854775808
+DECR min
+GET min
+SET decimal 1.5
+INCR decimal
+DBSIZE now
+FLUSHDB all
+QUIT now
+DBSIZE
+quit

@@ -46,7 +46,8 @@ A terminal-style console with a `miniredis>` prompt and the native CLI's banner.
 - Commands run strictly in the order typed, even when typed faster than the server answers.
 - **Up/Down** recall earlier commands of this page session.
 - **Clear history** empties the console. It does not touch the stored data. To delete data, run `CLEAR`.
-- `EXIT` prints `Exiting MiniRedis.` and a note that the shared server keeps running. The console stays usable.
+- `EXIT` and `QUIT` print their message (`Exiting MiniRedis.` or `Session closed.`) and a note that the shared server keeps running. The console stays usable.
+- After a successful write (`SET`, `MSET`, `INCR`, `DECR`, `DELETE`, `CLEAR`, `FLUSHDB`) the dashboard and key browser reload from the server.
 - If the server cannot be reached, the console prints `Error: Could not reach the MiniRedis server at …`. It never invents a result.
 - The example chips (`SET username Charan`, …) only fill in the input. You still press Enter.
 

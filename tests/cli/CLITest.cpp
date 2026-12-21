@@ -150,6 +150,8 @@ void help()
     CHECK(output.starts_with(kBanner + kPrompt));
     CHECK(output.ends_with(kEofTail));
     for (const char* syntax : {"SET key value", "GET key", "DELETE key", "EXISTS key", "SIZE",
+                               "MSET key value [key value ...]", "MGET key [key ...]", "INCR key",
+                               "DECR key", "DBSIZE", "FLUSHDB", "PING", "INFO", "COMMANDS", "QUIT",
                                "CLEAR", "HELP", "EXIT"}) {
         CHECK(contains(output, syntax));
     }
@@ -216,6 +218,25 @@ void multipleCommandsInSequence()
     CHECK(session.storage.size() == 1);
     CHECK(session.storage.get("greeting") == "hello   world");
     CHECK(!session.storage.exists("user"));
+}
+
+void quitStopsProcessing()
+{
+    Session session;
+    const std::string output = session.run("MSET a 1 b 2\nquit\nSET c 3\n");
+    // Like EXIT: no trailing prompt, and nothing after QUIT runs.
+    CHECK(output == transcript({"OK\n", "Session closed.\n"}, ""));
+    CHECK(session.storage.size() == 2);
+    CHECK(!session.storage.exists("c"));
+}
+
+void step2CommandsInSession()
+{
+    Session session;
+    const std::string output =
+        session.run("PING\nINCR n\nINCR n\nDECR n\nMSET x 1 y 2\nMGET x missing n\nDBSIZE\nFLUSHDB\nDBSIZE\n");
+    CHECK(output == transcript({"PONG\n", "1\n", "2\n", "1\n", "OK\n", "1) 1\n2) (nil)\n3) 1\n", "3\n",
+                                "OK\n", "0\n"}));
 }
 
 void exitStopsProcessing()
@@ -512,6 +533,8 @@ int main()
         {"HELP printed verbatim", helpPrintedVerbatim},
         {"repeated invalid commands then recovery", repeatedInvalidCommandsThenRecovery},
         {"EXIT after errors", exitAfterErrors},
+        {"QUIT stops processing", quitStopsProcessing},
+        {"Step 2 commands in a session", step2CommandsInSession},
     };
 
     std::size_t failedTests = 0;

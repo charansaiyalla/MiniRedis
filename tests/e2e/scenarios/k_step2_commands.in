@@ -1,0 +1,26 @@
+PING
+MSET user:101 Arjun user:102 Rahul
+MGET user:101 user:102 user:103
+SET empty 
+MGET empty user:103
+SET page:views 100
+INCR page:views
+GET page:views
+SET counter 10
+DECR counter
+GET counter
+incr visits
+decr balance
+DBSIZE
+SIZE
+INFO
+COMMANDS
+FLUSHDB
+DBSIZE
+MGET user:101 page:views
+SET city Hyderabad
+GET city
+DELETE city
+EXISTS city
+QUIT
+GET never-run

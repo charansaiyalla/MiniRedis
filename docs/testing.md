@@ -1,17 +1,17 @@
 # Testing
 
-MiniRedis has **141 automated C++ tests** in **16 CTest entries**. Building with `-DMINIREDIS_BUILD_SERVER=ON` adds a 17th entry, for **155** in total. The web GUI has **17** more TypeScript tests. All C++ tests pass in the Debug and strict Release configurations, with zero compiler warnings. No external test framework is used.
+MiniRedis has **197 automated C++ tests** in **18 CTest entries**. Building with `-DMINIREDIS_BUILD_SERVER=ON` adds a 19th entry, for **212** in total. The web GUI has **19** more TypeScript tests. All C++ tests pass in the Debug and strict Release configurations, with zero compiler warnings. No external test framework is used.
 
 | Kind | CTest entries | Tests | Purpose |
 |---|---|---:|---|
-| Unit tests | `StorageEngine`, `Parser`, `CommandProcessor`, `CLI` | 111 | Correctness of each module in isolation |
-| Service tests | `Service` | 11 | The server's thread-safe engine front end and its configuration, with no network |
+| Unit tests | `StorageEngine`, `Parser`, `CommandProcessor`, `CLI` | 164 | Correctness of each module in isolation |
+| Service tests | `Service` | 12 | The server's thread-safe engine front end and its configuration, with no network |
 | Stress tests | `Stress` | 9 | Correctness under large and long workloads |
-| End-to-end tests | `E2E.a_basic_operations` … `E2E.j_error_recovery` | 10 | The real `MiniRedis` executable, run with scripted input |
-| **Total (default build)** | **16** | **141** | |
-| HTTP API tests (server option) | `HttpApi` | 14 | The real HTTP server on a loopback port |
-| **Total (server build)** | **17** | **155** | |
-| Web GUI unit tests | `npm test` in `web/` (not CTest) | 17 | API client and formatting |
+| End-to-end tests | `E2E.a_basic_operations` … `E2E.l_step2_errors` | 12 | The real `MiniRedis` executable, run with scripted input |
+| **Total (default build)** | **18** | **197** | |
+| HTTP API tests (server option) | `HttpApi` | 15 | The real HTTP server on a loopback port |
+| **Total (server build)** | **19** | **212** | |
+| Web GUI unit tests | `npm test` in `web/` (not CTest) | 19 | API client, formatting and write-command detection |
 
 Performance benchmarks are **not** tests. They live in a separate executable that is not registered with CTest, and no test makes timing assertions (see [performance.md](performance.md)).
 
@@ -43,19 +43,20 @@ CTest only looks at the exit code. Each CTest entry has a 60-second timeout, so 
 
 | File | CTest entry / executable | Tests | What is covered |
 |---|---|---:|---|
-| `tests/storage/StorageEngineTest.cpp` | `StorageEngine` / `storage_engine_tests` | 29 | set/get/remove/exists/size/clear; overwrite; missing keys; empty values; empty-key rejection (`std::invalid_argument`, state unchanged); case sensitivity; spaces, special characters and embedded NUL in keys and values; very long data; independent instances; `get` returns an independent copy; randomised comparison with a reference model; `entries()` (empty store, every pair once, independent copies, after delete and clear); `memoryEstimate()` follows the stored data |
-| `tests/parser/ParserTest.cpp` | `Parser` / `parser_tests` | 34 | Every command; argument-count errors and their exact messages; unknown commands; case-insensitive names; case-sensitive arguments; leading, multiple and trailing whitespace; tabs and other whitespace; verbatim `SET` values, including empty ones; `\r` when called directly; NUL bytes; very long input; keys named like commands; malformed input never throws |
-| `tests/processor/CommandProcessorTest.cpp` | `CommandProcessor` / `command_processor_tests` | 27 | Each command's result status and exact message; `(nil)`; empty values; HELP text; EXIT status; invalid argument counts for every command; empty keys rejected without exceptions; invalid enum value; argument count checked before the key; storage shared through the injected engine |
-| `tests/cli/CLITest.cpp` | `CLI` / `cli_tests` | 21 | Banner and prompt; command sequences; error display; blank lines; EXIT stops reading further input; EOF; CRLF input and CRLF edge cases; **prompt flushed before every read** (via a stream buffer that records flushes); an already-failed input stream; only the injected streams are used; HELP printed verbatim; recovery after repeated errors |
+| `tests/storage/StorageEngineTest.cpp` | `StorageEngine` / `storage_engine_tests` | 47 | set/get/remove/exists/size/clear; overwrite; missing keys; empty values; empty-key rejection (`std::invalid_argument`, state unchanged); case sensitivity; spaces, special characters and embedded NUL in keys and values; very long data; independent instances; `get` returns an independent copy; randomised comparison with a reference model; `entries()` (empty store, every pair once, independent copies, after delete and clear); `memoryEstimate()` follows the stored data; **Step 2:** entry versions (first write, every write, reads unchanged, never reused, failed writes use none, independent stores); `incrementBy` (increment, decrement, missing key, accepted and rejected integer formats, 64-bit overflow and underflow, empty key, model comparison); `setMany` (insert and update, last duplicate wins, a bad key rejects the whole batch, empty and large batches) |
+| `tests/parser/ParserTest.cpp` | `Parser` / `parser_tests` | 47 | Every command; argument-count errors and their exact messages; unknown commands; case-insensitive names; case-sensitive arguments; leading, multiple and trailing whitespace; tabs and other whitespace; verbatim `SET` values, including empty ones; `\r` when called directly; NUL bytes; very long input; keys named like commands; malformed input never throws; **Step 2:** every new command with valid and invalid argument counts and exact messages; MGET order and duplicates; MSET pairs, odd counts and values with spaces; whitespace and case for new names; the SET rule unchanged; keys named like new commands; near-miss names (`PONG`, `INCRBY`, `FLUSHALL`, `COMMAND`); 10,000-key MGET and MSET; command-table consistency (every enumerator has one row, unique names, usage lines parse) |
+| `tests/processor/CommandProcessorTest.cpp` | `CommandProcessor` / `command_processor_tests` | 47 | Each command's result status and exact message; `(nil)`; empty values; HELP text; EXIT status; invalid argument counts for every command; empty keys rejected without exceptions; invalid enum value; argument count checked before the key; storage shared through the injected engine; **Step 2:** PING; INCR/DECR (update, missing keys, invalid values leave value and version unchanged, 64-bit limits, argument checks); MGET numbered lines, order, empty versus missing, 5,000 keys; MSET (versions, last duplicate wins, invalid input writes nothing); DBSIZE; FLUSHDB; exact INFO output; COMMANDS; HELP lists every table row; QUIT status and message; the full Parser → Processor path |
+| `tests/cli/CLITest.cpp` | `CLI` / `cli_tests` | 23 | Banner and prompt; command sequences; error display; blank lines; EXIT stops reading further input; EOF; CRLF input and CRLF edge cases; **prompt flushed before every read** (via a stream buffer that records flushes); an already-failed input stream; only the injected streams are used; HELP printed verbatim; recovery after repeated errors; **Step 2:** HELP shows every command; QUIT stops reading further input; a session using every new command |
 
 ## Server and web GUI tests
 
 | File | CTest entry / executable | Tests | What is covered |
 |---|---|---:|---|
-| `tests/server/ServiceTest.cpp` | `Service` / `service_tests` | 11 | Every command through `MiniRedisService`; parse errors carry the parser's exact messages; EXIT leaves the service and data intact; empty and spaced values; sorted, limited key listing; statistics; 8 writer threads and 2 reader threads at once with nothing lost; environment configuration (defaults, parsing, invalid `PORT`/host rejected) |
-| `tests/server/HttpApiTest.cpp` | `HttpApi` / `http_api_tests` (only with `MINIREDIS_BUILD_SERVER=ON`) | 14 | Starts the real `HttpServer` on a free loopback port and uses an HTTP client. Covers health; SET/GET; DELETE/EXISTS; SIZE/CLEAR; HELP/EXIT, with the server still running after EXIT; the engine's exact error messages; malformed JSON, missing or non-string `command`, line breaks, an oversized body (413), unknown route (404) and wrong method (405 with `Allow`); empty keys and values; 32 KiB and Unicode values; key enumeration, including truncation; statistics; state shared between clients; 8 threads × 50 requests in parallel; CORS headers, allowed and refused preflight |
+| `tests/server/ServiceTest.cpp` | `Service` / `service_tests` | 12 | Every command through `MiniRedisService`; parse errors carry the parser's exact messages; EXIT leaves the service and data intact; empty and spaced values; sorted, limited key listing; statistics; 8 writer threads and 2 reader threads at once with nothing lost; environment configuration (defaults, parsing, invalid `PORT`/host rejected); **Step 2:** QUIT leaves the service intact; the new commands through the service |
+| `tests/server/HttpApiTest.cpp` | `HttpApi` / `http_api_tests` (only with `MINIREDIS_BUILD_SERVER=ON`) | 15 | Starts the real `HttpServer` on a free loopback port and uses an HTTP client. Covers health; SET/GET; DELETE/EXISTS; SIZE/CLEAR; HELP/EXIT, with the server still running after EXIT; the engine's exact error messages; malformed JSON, missing or non-string `command`, line breaks, an oversized body (413), unknown route (404) and wrong method (405 with `Allow`); empty keys and values; 32 KiB and Unicode values; key enumeration, including truncation; statistics; state shared between clients; 8 threads × 50 requests in parallel; CORS headers, allowed and refused preflight; **Step 2:** QUIT answered with `"status":"exit"` while the server keeps running; the new commands and an MSET error over HTTP |
 | `web/src/api/client.test.ts` | `npm test` | 13 | The frontend API client, using a fake `fetch`: request format, engine errors returned as results, empty output, EXIT, server-rejected requests, wrong or non-JSON responses, unreachable server, timeout, key listing and statistics parsing |
 | `web/src/lib/format.test.ts` | `npm test` | 4 | Byte and count formatting |
+| `web/src/lib/consoleEntries.test.ts` | `npm test` | 2 | Which commands count as writes (SET, MSET, INCR, DECR, DELETE, CLEAR, FLUSHDB), so the dashboard reloads after them |
 
 ThreadSanitizer is not available with MinGW, so the concurrency tests check results (no lost or corrupted writes), not the absence of data races. The design avoids races by holding one mutex in `MiniRedisService` for every engine access.
 
@@ -85,6 +86,8 @@ Each scenario in `tests/e2e/scenarios/` is a pair of files: `<name>.in` (input) 
 | `h_exit_termination` | Input after EXIT is ignored |
 | `i_crlf_line_endings` | Windows line endings |
 | `j_error_recovery` | Normal operation after errors |
+| `k_step2_commands` | PING, MSET, MGET (with an empty value and a missing key), INCR, DECR, DBSIZE, INFO, COMMANDS, FLUSHDB, then QUIT ends the session (the line after it never runs) |
+| `l_step2_errors` | Argument errors for the new commands, INCR/DECR on text, decimals and the 64-bit limits (values unchanged), lower-case `quit` |
 
 **Known limitation.** On Windows, the MinGW C runtime opens stdin in text mode, so CRLF is already converted to LF before MiniRedis sees it. `i_crlf_line_endings` therefore passes on Windows even without the CLI's `\r` stripping. The stripping itself is covered by the in-memory CLI tests.
 
@@ -97,7 +100,7 @@ Every bug fix or behaviour change should come with a test. The whole suite runs 
 Configure and build (see [build_and_installation.md](build_and_installation.md)), then:
 
 ```powershell
-# All entries (16, or 17 with the server option)
+# All entries (18, or 19 with the server option)
 ctest --test-dir build --output-on-failure
 
 # List the entries without running them
@@ -113,7 +116,7 @@ ctest --test-dir build -R Parser
 
 ### Inspecting results
 
-- `ctest` prints one line per entry and a summary, such as `100% tests passed out of 16`. Use `-V` for the full output of every entry.
+- `ctest` prints one line per entry and a summary, such as `100% tests passed out of 18`. Use `-V` for the full output of every entry.
 - With `--output-on-failure`, a failing unit test prints the failed `CHECK` with file and line. A failing E2E test prints the expected and actual transcripts.
 - The log of the last run is in `build/Testing/Temporary/LastTest.log`.
 
@@ -121,9 +124,9 @@ ctest --test-dir build -R Parser
 
 | Configuration | How | Status |
 |---|---|---|
-| Debug | `cmake -S . -B build -G Ninja` | 16/16 pass, 0 warnings (17/17 with `-DMINIREDIS_BUILD_SERVER=ON`) |
-| Release | `-DCMAKE_BUILD_TYPE=Release` | 16/16 pass, 0 warnings |
-| Strict Release | Release with the extra flags below | 17/17 pass, 0 warnings (server option on) |
+| Debug | `cmake -S . -B build -G Ninja` | 18/18 pass, 0 warnings (19/19 with `-DMINIREDIS_BUILD_SERVER=ON`) |
+| Release | `-DCMAKE_BUILD_TYPE=Release` | 18/18 pass, 0 warnings |
+| Strict Release | Release with the extra flags below | 19/19 pass, 0 warnings (server option on) |
 
 All targets always use `-Wall -Wextra -Wpedantic`. The strict configuration adds:
 

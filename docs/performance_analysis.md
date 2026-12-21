@@ -48,6 +48,8 @@ Median ns/op at 10,000 entries (random order); allocations per operation in brac
 
 Requested bytes come from the counting `operator new` in the harness and are exact. Private bytes are what the OS charged the process (Windows `PrivateUsage`) and include allocator overhead.
 
+> **Note (Step 2):** the figures in this section were measured in Phase 14, when each entry stored only a `std::string` value. Step 2 added an 8-byte version to every entry, so the node is now 88 bytes and every requested-bytes figure below is 8 bytes higher. The re-measured values are in [performance.md](performance.md#step-2-memory-re-measurement).
+
 | Profile | Requested bytes per inserted entry (incl. amortised bucket arrays) | Allocations per entry | Private bytes per entry (1,000,000 entries) |
 |---|---:|---:|---:|
 | short (8/8) | 102.8 (1M), 107.3 (100k) | 1 | ≈ 120 B (114.6 MiB) |
@@ -83,7 +85,7 @@ The process-memory stages in section F of the baseline show the following, for s
 
 ## 4. Buckets, load factor and rehashing
 
-From the mirror `std::unordered_map<std::string, std::string>` (the same type `StorageEngine` uses), growing to 1,000,000 short entries:
+From a mirror map with the same keys as `StorageEngine`, growing to 1,000,000 short entries. In Phase 14 the mirror was `std::unordered_map<std::string, std::string>`, the type `StorageEngine` used then; since Step 2 it maps to an `Entry`-sized value (value + 64-bit version). The re-run in Step 2 produced the same 17 rehashes and bucket counts, because growth depends only on the number of keys:
 
 - **`max_load_factor()` is 1.0** (the standard default; `StorageEngine` does not change it).
 - **17 rehashes** happen on the way to 1M entries. Each one at least doubles the bucket count, to the next prime in libstdc++'s table (13, 29, 59, 127, 257, 541, 1,109, 2,357, 5,087, 10,273, 20,753, 42,043, 85,229, 172,933, …, 1,447,153).
@@ -137,6 +139,6 @@ Short commands, median ns per command (runs 1 and 2):
 ## 8. Summary
 
 - **Storage operations are fast, and the hash table behaves as designed**: O(1) operation count and a load factor that stays between 0.5 and 1.0. The costs that do grow come from the memory hierarchy, from allocation of strings longer than 15 bytes, and from copying large values.
-- **Memory overhead is about 100 bytes per entry plus the heap blocks of long strings.** Memory is retained after deletion, so the footprint follows the peak number of entries.
+- **Memory overhead is about 110 bytes per entry (110.8 measured for short entries since Step 2; about 103 in Phase 14) plus the heap blocks of long strings.** Memory is retained after deletion, so the footprint follows the peak number of entries.
 - **Rehashing costs about 35% of total insert time when building a large store, plus occasional long pauses.** It can only be avoided with a reserve API, which `StorageEngine` doesn't have.
 - **For the real program, console I/O dominates everything else by more than an order of magnitude.**

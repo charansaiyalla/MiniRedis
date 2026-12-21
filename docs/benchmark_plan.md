@@ -118,8 +118,9 @@ Insert-only is covered by `set_new` in section A.
   refilling, and after `clear()`. Profiles `short` and `medium`; N = 100,000
   and 1,000,000.
 - **Requested heap bytes** per inserted entry, from the allocation counter.
-- **Hash-table growth:** a mirror `std::unordered_map<std::string, std::string>`
-  (the same type `StorageEngine` uses) grown to 1,000,000 entries, recording
+- **Hash-table growth:** a mirror `std::unordered_map<std::string, Entry>` (since
+  Step 2; Entry = value + 64-bit version, the same node layout `StorageEngine`
+  uses; `std::string` values before Step 2) grown to 1,000,000 entries, recording
   each rehash, the bucket count, the load factor and `max_load_factor`.
 - **Rehash cost:** insert 1,000,000 entries into the mirror map with and
   without `reserve(N)`.

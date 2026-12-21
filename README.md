@@ -4,7 +4,7 @@ An educational, Redis-inspired in-memory key-value store written from scratch in
 
 ## Status
 
-The core is complete and tested. The eight commands below are implemented in an interactive command-line program, covered by automated tests and benchmarked. A **web GUI** reuses the same engine through a small HTTP server: a dashboard, a browser-based CLI console and a key browser. TTL, LRU eviction and persistence are **not implemented**; they are possible future work. MiniRedis is a learning project, not a Redis replacement, and it is not compatible with Redis clients.
+The core is complete and tested. The 18 commands below are implemented in an interactive command-line program, covered by automated tests and benchmarked. A **web GUI** reuses the same engine through a small HTTP server: a dashboard, a browser-based CLI console and a key browser. TTL, LRU eviction and persistence are **not implemented**; they are possible future work. MiniRedis is a learning project, not a Redis replacement, and it is not compatible with Redis clients.
 
 ## Features
 
@@ -27,10 +27,19 @@ The core is complete and tested. The eight commands below are implemented in an 
 | `GET key` | Prints the value, or `(nil)` if the key is missing |
 | `DELETE key` | Prints `1` if the key was removed, `0` if it was missing |
 | `EXISTS key` | Prints `1` or `0` |
-| `SIZE` | Prints the number of keys |
-| `CLEAR` | Removes all keys and prints `OK` |
-| `HELP` | Lists the commands |
+| `MSET key value [key value ...]` | Stores several pairs (single-word values) and prints `OK` |
+| `MGET key [key ...]` | Prints one numbered line per key: `1) value` or `2) (nil)` |
+| `INCR key` / `DECR key` | Adds or subtracts 1 from a 64-bit integer value (a missing key counts as 0) and prints the result |
+| `SIZE` / `DBSIZE` | Prints the number of keys |
+| `CLEAR` / `FLUSHDB` | Removes all keys and prints `OK` |
+| `PING` | Prints `PONG` |
+| `INFO` | Prints name, version, key count, data size and an estimated memory size |
+| `COMMANDS` | Lists the syntax of every command |
+| `HELP` | Lists the commands with descriptions |
+| `QUIT` | Prints `Session closed.` and ends the session (in the CLI: quits) |
 | `EXIT` | Prints `Exiting MiniRedis.` and quits |
+
+Every stored entry also carries an internal version number that each write updates. It is groundwork for later features and is not shown by any command yet.
 
 Exact syntax, parsing rules and error messages are in [docs/commands.md](docs/commands.md).
 
@@ -121,13 +130,13 @@ Exiting MiniRedis.
 ctest --test-dir build --output-on-failure
 ```
 
-There are 16 CTest entries covering 141 tests:
-- 111 unit tests across the four modules;
-- 11 service-layer tests (thread-safe engine front end and server configuration);
+There are 18 CTest entries covering 197 tests:
+- 164 unit tests across the four modules;
+- 12 service-layer tests (thread-safe engine front end and server configuration);
 - 9 stress tests;
-- 10 end-to-end scenarios that run the real executable.
+- 12 end-to-end scenarios that run the real executable.
 
-With `-DMINIREDIS_BUILD_SERVER=ON`, a 17th entry adds 14 HTTP API tests against a real in-process server (155 tests). The web GUI has 17 more (`npm test` in `web/`). All C++ tests pass in Debug and in a Release build with strict warnings as errors. See [docs/testing.md](docs/testing.md).
+With `-DMINIREDIS_BUILD_SERVER=ON`, a 19th entry adds 15 HTTP API tests against a real in-process server (212 tests). The web GUI has 19 more (`npm test` in `web/`). All C++ tests pass in Debug and in a Release build with strict warnings as errors. See [docs/testing.md](docs/testing.md).
 
 ## Web GUI
 
@@ -176,7 +185,7 @@ Options:
 All figures were measured on a single machine (Intel i5-13500H laptop, Windows 11, GCC 16.2, Release build). Results vary by about ±10–20% between runs, and other hardware will differ.
 
 - Storage operations take tens of nanoseconds at 1,000 keys (for example, `GET` ≈ 24 ns), and about 140–610 ns at 1,000,000 keys, where cache misses dominate. `SIZE` takes about 1 ns.
-- Memory use is about 100 bytes per entry for short keys and values, plus the size of any key or value longer than 15 characters.
+- Memory use is about 110 bytes per entry for short keys and values (re-measured after Step 2 added an 8-byte version to every entry), plus the size of any key or value longer than 15 characters.
 - Phase 14 optimisations:
   - Removed duplicate copies of large `SET` and `GET` values in the parser and processor.
   - Configured the console streams for faster I/O. With piped input, the program processes commands 26–31% faster: about 3 µs instead of 4.2 µs per command. This speeds up application I/O only, not the storage engine itself.

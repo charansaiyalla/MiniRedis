@@ -28,7 +28,7 @@ The CLI is the only layer that talks to the outside world. It reads a line, asks
 
 ### 1. CLI (`include/cli/CLI.hpp`, `src/cli/CLI.cpp`)
 
-- **Responsibility:** the read–eval–print loop. It prints the banner and the prompt, reads lines, skips blank lines, sends each line to the Parser and then to the CommandProcessor, and formats the reply. It stops on `EXIT` or end of input.
+- **Responsibility:** the read–eval–print loop. It prints the banner and the prompt, reads lines, skips blank lines, sends each line to the Parser and then to the CommandProcessor, and formats the reply. It stops on `EXIT`, `QUIT` or end of input.
 - **Inputs:** an `std::istream` of text lines.
 - **Outputs:** an `std::ostream` with the banner, prompts, replies and `Error: …` lines.
 - **Dependencies:** `Parser` (to parse), `CommandProcessor` (to execute), and the two injected streams.
@@ -39,7 +39,7 @@ The CLI is the only layer that talks to the outside world. It reads a line, asks
   - One trailing `\r` is stripped from each line, to handle CRLF input.
   - Parse errors and processor errors are both shown with an `Error: ` prefix.
 
-### 2. Parser (`include/parser/Parser.hpp`, `src/parser/Parser.cpp`)
+### 2. Parser (`include/parser/Parser.hpp`, `src/parser/Parser.cpp`, plus the command table in `include/parser/CommandTable.hpp`, `src/parser/CommandTable.cpp`)
 
 - **Responsibility:** convert one line of text into a `Command` (type + arguments) or a `ParseError` with a user-readable message.
 - **Inputs:** `const std::string&`, one line without its line terminator.
@@ -51,27 +51,28 @@ The CLI is the only layer that talks to the outside world. It reads a line, asks
   - Command names are case-insensitive; arguments are kept byte for byte.
   - `SET` takes the rest of the line as its value, so values may contain spaces.
   - Argument counts are checked here, so the user gets a usage hint.
+  - All 18 commands are described once, in the command table: name, type, argument rule (none, one key, key + rest of line, one or more keys, key-value pairs), usage and summary. The processor and HELP/COMMANDS read the same table.
 
 ### 3. CommandProcessor (`include/processor/CommandProcessor.hpp`, `src/processor/CommandProcessor.cpp`)
 
 - **Responsibility:** execute a `Command` against the StorageEngine and describe the outcome as a `CommandResult` (`SUCCESS`, `ERROR` or `EXIT`, plus a message).
 - **Inputs:** `const Command&`.
 - **Outputs:** `CommandResult`.
-- **Dependencies:** `StorageEngine` (held by reference), and the `Command`/`CommandType` types from the parser header.
+- **Dependencies:** `StorageEngine` (held by reference), the `Command`/`CommandType` types from the parser header, and the command table (for validation, HELP and COMMANDS).
 - **Should not:** parse text, perform I/O, or let exceptions escape for malformed commands.
 - **Design decisions:**
   - It validates the argument count and non-empty keys again, defensively. A `Command` built by hand (for example in a test) therefore produces an `ERROR` result rather than undefined behaviour or an exception from the storage engine.
-  - `EXIT` is reported as a status; the processor does not end the program itself.
+  - `EXIT` and `QUIT` are reported as an `EXIT` status; the processor does not end the program itself. The CLI stops on it, the HTTP server does not.
 
 ### 4. StorageEngine (`include/storage/StorageEngine.hpp`, `src/storage/StorageEngine.cpp`)
 
-- **Responsibility:** own the data and provide `set`, `get`, `remove`, `exists`, `size` and `clear`.
+- **Responsibility:** own the data and provide `set`, `setMany`, `get`, `incrementBy`, `remove`, `exists`, `version`, `size` and `clear`, and keep a version number for every entry.
 - **Inputs:** keys and values as `const std::string&`.
-- **Outputs:** `std::optional<std::string>` from `get`, `bool` from `remove` and `exists`, `std::size_t` from `size`.
+- **Outputs:** `std::optional<std::string>` from `get`, `IncrementResult` (new value or error) from `incrementBy`, `std::optional<std::uint64_t>` from `version`, `bool` from `remove` and `exists`, `std::size_t` from `size`.
 - **Dependencies:** none outside the standard library.
 - **Should not:** know about commands, text formats or I/O.
 - **Design decisions:**
-  - One private `std::unordered_map<std::string, std::string>`.
+  - One private `std::unordered_map<std::string, Entry>`, where the private `Entry` holds the value and its version. One counter per engine gives every successful write the next version number; numbers are never reused.
   - Empty keys are rejected with `std::invalid_argument` by every key-taking method. They signal a programming error, not user input.
   - `get` returns a copy, so callers never hold references into the map.
 
@@ -88,16 +89,16 @@ The CLI is the only layer that talks to the outside world. It reads a line, asks
 1. **User enters a command.** For example, the user types `SET city Paris` and presses Enter. With redirected input, the next line of the file is used instead.
 2. **CLI reads input.** `CLI::run` has already printed `miniredis> ` and flushed it. `std::getline` returns the line. One trailing `\r` is removed, and if the line is empty or only whitespace, the loop just prompts again.
 3. **Parser interprets the input.**
-   - `Parser::parse` reads the first whitespace-delimited token (`SET`) and matches it case-insensitively against the eight known names.
+   - `Parser::parse` reads the first whitespace-delimited token (`SET`) and looks it up case-insensitively in the command table of 18 commands.
    - For `SET`, the next token is the key (`city`). Everything after the single separator character that follows the key is the value (`Paris`).
    - The result is `Command{CommandType::SET, {"city", "Paris"}}`. If anything is wrong, the result is a `ParseError` instead; the CLI prints `Error: <message>` and goes back to step 2.
 4. **CommandProcessor executes the structured command.** `execute` validates the argument count and the key, then dispatches on `CommandType`.
-5. **StorageEngine performs the operation.** Here that is `set("city", "Paris")`, which inserts the key or overwrites its value.
+5. **StorageEngine performs the operation.** Here that is `set("city", "Paris")`, which inserts the key or overwrites its value and gives the entry the next version number.
 6. **The result travels back.** The processor returns `CommandResult{CommandStatus::SUCCESS, "OK"}`.
 7. **CLI displays the result.**
    - `SUCCESS`: the CLI prints the message followed by a newline.
    - `ERROR`: it prints `Error: <message>`.
-   - `EXIT`: it prints the message and returns from `run`, which ends the program.
+   - `EXIT` (from `EXIT` or `QUIT`): it prints the message and returns from `run`, which ends the program.
    - In every other case it prompts again.
 
 ## D. Diagrams
@@ -111,7 +112,7 @@ flowchart TD
     main["main.cpp<br/>(composition root)"]
     CLI["cli::CLI"]
     Proc["processor::CommandProcessor"]
-    Parser["parser::Parser<br/>Command, ParseError, ParseResult"]
+    Parser["parser::Parser<br/>Command, ParseError, ParseResult,<br/>command table"]
     Store["storage::StorageEngine"]
     STL["C++ standard library"]
 
@@ -122,12 +123,12 @@ flowchart TD
     CLI --> Parser
     CLI --> Proc
     Proc --> Store
-    Proc -- "uses Command / CommandType" --> Parser
+    Proc -- "uses Command, CommandType,<br/>command table" --> Parser
     Parser --> STL
     Store --> STL
 ```
 
-At build level, all four `.cpp` modules are compiled into the static library `miniredis_core`. The `MiniRedis` executable (`src/main.cpp`) and every test executable link against it.
+At build level, the five `.cpp` files of the four modules (the parser has two: `Parser.cpp` and `CommandTable.cpp`) are compiled into the static library `miniredis_core`. The `MiniRedis` executable (`src/main.cpp`) and every test executable link against it.
 
 ### SET command sequence
 
@@ -209,7 +210,7 @@ sequenceDiagram
 - **Composition root.** `main.cpp` is the only place where concrete objects are created and connected. No class creates its own collaborators.
 - **Dependency injection.** `CommandProcessor` receives its `StorageEngine&`, and `CLI` receives its `Parser&`, `CommandProcessor&`, `std::istream&` and `std::ostream&`, through the constructor. Tests inject string streams and fresh engines in exactly the same way. This is plain constructor injection with concrete types; there are no interfaces or containers.
 - **RAII.** All resources are owned by objects with automatic lifetime: the map inside `StorageEngine` and the strings inside it. Production code contains no `new`, `delete` or manual memory management.
-- **Encapsulation.** `StorageEngine`'s map is private, and access goes through its six methods. The parser's helpers (`Scanner`, the command table) and the processor's helpers are in unnamed namespaces inside the `.cpp` files, invisible to other modules.
+- **Encapsulation.** `StorageEngine`'s map and its `Entry` type are private, and access goes through its public methods. The parser's helpers (`Scanner`) and the processor's helpers are in unnamed namespaces inside the `.cpp` files, invisible to other modules. The command table is shared on purpose through `parser/CommandTable.hpp`, and its rows are read-only.
 - **Const correctness.**
   - `Parser::parse`, `StorageEngine::get`, `StorageEngine::exists` and `StorageEngine::size` are `const`. Inputs are taken as `const&`.
   - Results that must not be ignored are marked `[[nodiscard]]`: `parse`, `get`, `exists`, `size` and `execute`.
@@ -260,6 +261,6 @@ Design choices and their trade-offs:
 | Choice | Reason | Trade-off |
 | --- | --- | --- |
 | One global mutex | Simplest correct way to share a non-thread-safe engine | No parallelism between requests |
-| `EXIT` does not stop the server | The server is shared, so one client must not end everyone's session | Differs from the CLI, which stops on EXIT |
+| `EXIT` and `QUIT` do not stop the server | The server is shared, so one client must not end everyone's session | Differs from the CLI, which stops on either |
 | Server option OFF by default | The CLI, tests and benchmarks stay offline, with no third-party code | Building the server needs `-DMINIREDIS_BUILD_SERVER=ON` and a download |
 | Key listing capped at 1000 | Bounded response size | No paging yet |

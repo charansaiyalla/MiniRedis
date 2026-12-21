@@ -6,11 +6,14 @@
 
 #include "processor/CommandProcessor.hpp"
 
+#include "parser/CommandTable.hpp"
 #include "parser/Parser.hpp"
 #include "storage/StorageEngine.hpp"
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <variant>
 #include <exception>
 #include <functional>
 #include <iostream>
@@ -343,7 +346,8 @@ void exactResultMessages()
     CHECK(help.starts_with("Available commands"));
     // One header line plus one line per command; no trailing newline (the
     // CLI adds the final newline when it prints the message).
-    CHECK(std::count(help.begin(), help.end(), '\n') == 8);
+    CHECK(std::count(help.begin(), help.end(), '\n') ==
+          static_cast<std::ptrdiff_t>(miniredis::parser::commandTable().size()));
     CHECK(!help.ends_with("\n"));
 }
 
@@ -405,6 +409,283 @@ void valuesPassThroughUnchanged()
     CHECK(storage.size() == 1);
 }
 
+// --- Step 2 commands ---------------------------------------------------------------
+
+CommandResult run(CommandProcessor& processor, CommandType type, std::vector<std::string> args = {})
+{
+    return processor.execute(Command{type, std::move(args)});
+}
+
+void pingRepliesPong()
+{
+    StorageEngine storage;
+    storage.set("a", "1");
+    CommandProcessor processor(storage);
+    CHECK(isSuccess(run(processor, CommandType::PING), "PONG"));
+    CHECK(storage.size() == 1);
+    CHECK(storage.version("a") == std::uint64_t{1}); // nothing written
+    CHECK(isError(run(processor, CommandType::PING, {"x"}), {"Wrong number of arguments for PING: expected 0, got 1."}));
+}
+
+void incrAndDecrUpdateStorage()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    storage.set("page:views", "100");
+    CHECK(isSuccess(run(processor, CommandType::INCR, {"page:views"}), "101"));
+    CHECK(storage.get("page:views") == "101");
+    storage.set("counter", "10");
+    CHECK(isSuccess(run(processor, CommandType::DECR, {"counter"}), "9"));
+    CHECK(storage.get("counter") == "9");
+}
+
+void incrAndDecrMissingKeys()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    CHECK(isSuccess(run(processor, CommandType::INCR, {"new"}), "1"));
+    CHECK(isSuccess(run(processor, CommandType::DECR, {"other"}), "-1"));
+    CHECK(storage.get("new") == "1");
+    CHECK(storage.get("other") == "-1");
+}
+
+void incrAndDecrRejectInvalidValues()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    for (const std::string bad : {"abc", "", "1.5", "+1", " 1"}) {
+        storage.set("k", bad);
+        const auto version = storage.version("k");
+        const CommandResult result = run(processor, CommandType::INCR, {"k"});
+        CHECK(result.status == CommandStatus::ERROR);
+        CHECK(result.message == "Value is not an integer or is out of range.");
+        CHECK(storage.get("k") == bad);
+        CHECK(storage.version("k") == version); // no mutation at all
+        CHECK(run(processor, CommandType::DECR, {"k"}).message == "Value is not an integer or is out of range.");
+    }
+}
+
+void incrAndDecrNumericBoundaries()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    storage.set("max", "9223372036854775807");
+    const CommandResult overflow = run(processor, CommandType::INCR, {"max"});
+    CHECK(overflow.status == CommandStatus::ERROR && overflow.message == "Increment or decrement would overflow.");
+    CHECK(storage.get("max") == "9223372036854775807");
+    CHECK(isSuccess(run(processor, CommandType::DECR, {"max"}), "9223372036854775806"));
+
+    storage.set("min", "-9223372036854775808");
+    CHECK(run(processor, CommandType::DECR, {"min"}).message == "Increment or decrement would overflow.");
+    CHECK(storage.get("min") == "-9223372036854775808");
+    CHECK(isSuccess(run(processor, CommandType::INCR, {"min"}), "-9223372036854775807"));
+}
+
+void incrAndDecrArgumentChecks()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    CHECK(run(processor, CommandType::INCR).message == "Wrong number of arguments for INCR: expected 1, got 0.");
+    CHECK(run(processor, CommandType::DECR, {"a", "b"}).message == "Wrong number of arguments for DECR: expected 1, got 2.");
+    CHECK(run(processor, CommandType::INCR, {""}).message == "INCR requires a non-empty key.");
+    CHECK(storage.size() == 0);
+}
+
+void mgetReturnsNumberedLinesInOrder()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    storage.set("user:101", "Arjun");
+    storage.set("user:102", "Rahul");
+    CHECK(isSuccess(run(processor, CommandType::MGET, {"user:101", "user:102", "user:103"}),
+                    "1) Arjun\n2) Rahul\n3) (nil)"));
+    CHECK(isSuccess(run(processor, CommandType::MGET, {"user:102", "user:101", "user:102"}),
+                    "1) Rahul\n2) Arjun\n3) Rahul"));
+    CHECK(isSuccess(run(processor, CommandType::MGET, {"user:101"}), "1) Arjun"));
+    CHECK(storage.size() == 2);
+}
+
+void mgetDistinguishesEmptyFromMissing()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    storage.set("empty", "");
+    storage.set("spaced", " two  words ");
+    CHECK(isSuccess(run(processor, CommandType::MGET, {"empty", "missing", "spaced"}),
+                    "1) \n2) (nil)\n3)  two  words "));
+}
+
+void mgetArgumentChecks()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    CHECK(run(processor, CommandType::MGET).message ==
+          "Wrong number of arguments for MGET: expected at least 1, got 0.");
+    CHECK(run(processor, CommandType::MGET, {"a", ""}).message == "MGET requires a non-empty key.");
+}
+
+void mgetManyKeys()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    std::vector<std::string> keys;
+    std::string expected;
+    for (int i = 0; i < 5'000; ++i) {
+        const std::string key = "k" + std::to_string(i);
+        if (i % 2 == 0) {
+            storage.set(key, "v" + std::to_string(i));
+        }
+        keys.push_back(key);
+        expected += (i > 0 ? "\n" : "") + std::to_string(i + 1) + ") " +
+                    (i % 2 == 0 ? "v" + std::to_string(i) : std::string("(nil)"));
+    }
+    CHECK(isSuccess(run(processor, CommandType::MGET, keys), expected));
+}
+
+void msetStoresPairs()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    storage.set("user:101", "old");
+    CHECK(isSuccess(run(processor, CommandType::MSET, {"user:101", "Arjun", "user:102", "Rahul"}), "OK"));
+    CHECK(storage.get("user:101") == "Arjun");
+    CHECK(storage.get("user:102") == "Rahul");
+    CHECK(storage.size() == 2);
+    CHECK(storage.version("user:101") == std::uint64_t{2});
+    CHECK(storage.version("user:102") == std::uint64_t{3});
+    // Duplicate keys: the last pair wins.
+    CHECK(isSuccess(run(processor, CommandType::MSET, {"d", "1", "d", "2"}), "OK"));
+    CHECK(storage.get("d") == "2");
+}
+
+void msetRejectsInvalidInputWithoutWriting()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    storage.set("keep", "original");
+    CHECK(run(processor, CommandType::MSET, {"keep", "x", "odd"}).message ==
+          "Wrong number of arguments for MSET: expected an even number, at least 2, got 3.");
+    CHECK(run(processor, CommandType::MSET).message ==
+          "Wrong number of arguments for MSET: expected an even number, at least 2, got 0.");
+    CHECK(run(processor, CommandType::MSET, {"keep", "x", "", "y"}).message == "MSET requires a non-empty key.");
+    CHECK(storage.get("keep") == "original");
+    CHECK(storage.size() == 1);
+    CHECK(storage.version("keep") == std::uint64_t{1});
+}
+
+void msetAllowsEmptyValueThroughTheApi()
+{
+    // The parser cannot produce an empty MSET value, but the processor and
+    // engine treat a value as an arbitrary string, as for SET.
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    CHECK(isSuccess(run(processor, CommandType::MSET, {"e", ""}), "OK"));
+    CHECK(storage.get("e") == "");
+}
+
+void dbsizeMatchesSize()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    CHECK(isSuccess(run(processor, CommandType::DBSIZE), "0"));
+    storage.set("a", "1");
+    storage.set("b", "");
+    CHECK(isSuccess(run(processor, CommandType::DBSIZE), "2"));
+    CHECK(run(processor, CommandType::DBSIZE).message == run(processor, CommandType::SIZE).message);
+    CHECK(isError(run(processor, CommandType::DBSIZE, {"x"}), {"DBSIZE", "expected 0, got 1"}));
+}
+
+void flushdbClearsEverything()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    storage.set("a", "1");
+    storage.set("b", "2");
+    CHECK(isSuccess(run(processor, CommandType::FLUSHDB), "OK"));
+    CHECK(storage.size() == 0);
+    CHECK(isSuccess(run(processor, CommandType::FLUSHDB), "OK")); // already empty
+    // CLEAR still works the same way.
+    storage.set("c", "3");
+    CHECK(isSuccess(run(processor, CommandType::CLEAR), "OK"));
+    CHECK(storage.size() == 0);
+    CHECK(isError(run(processor, CommandType::FLUSHDB, {"x"}), {"FLUSHDB", "expected 0, got 1"}));
+}
+
+void infoReportsRealFigures()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    storage.set("ab", "xyz");
+    const auto memory = storage.memoryEstimate();
+    const std::string expected = std::string("name:MiniRedis\nversion:") + MINIREDIS_TEST_VERSION +
+                                 "\nkeys:1\ndata_bytes:5\nestimated_memory_bytes:" +
+                                 std::to_string(memory.estimatedBytes) + "\ncommands:" +
+                                 std::to_string(miniredis::parser::commandTable().size());
+    CHECK(isSuccess(run(processor, CommandType::INFO), expected));
+    CHECK(storage.size() == 1);
+    CHECK(storage.version("ab") == std::uint64_t{1});
+    CHECK(isError(run(processor, CommandType::INFO, {"all"}), {"INFO", "expected 0, got 1"}));
+}
+
+void commandsListsEveryUsage()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    const CommandResult result = run(processor, CommandType::COMMANDS);
+    CHECK(result.status == CommandStatus::SUCCESS);
+    std::string expected;
+    for (const auto& info : miniredis::parser::commandTable()) {
+        expected += (expected.empty() ? "" : "\n") + std::string(info.usage);
+    }
+    CHECK(result.message == expected);
+    CHECK(result.message.starts_with("SET key value\nGET key\n"));
+    CHECK(result.message.ends_with("\nQUIT\nEXIT"));
+}
+
+void helpListsEveryCommand()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    const std::string help = run(processor, CommandType::HELP).message;
+    for (const auto& info : miniredis::parser::commandTable()) {
+        CHECK(contains(help, "\n  " + std::string(info.usage) + "  "));
+        CHECK(contains(help, std::string(info.summary)));
+    }
+}
+
+void quitEndsTheSessionWithoutTouchingData()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    storage.set("a", "1");
+    const CommandResult quit = run(processor, CommandType::QUIT);
+    CHECK(quit.status == CommandStatus::EXIT);
+    CHECK(quit.message == "Session closed.");
+    CHECK(storage.get("a") == "1");
+    // EXIT is unchanged.
+    const CommandResult exitResult = run(processor, CommandType::EXIT);
+    CHECK(exitResult.status == CommandStatus::EXIT && exitResult.message == "Exiting MiniRedis.");
+    CHECK(isError(run(processor, CommandType::QUIT, {"now"}), {"QUIT", "expected 0, got 1"}));
+}
+
+void step2CommandsThroughParser()
+{
+    // The real flow: Parser -> CommandProcessor -> StorageEngine.
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    const miniredis::parser::Parser parser;
+    const auto exec = [&](const std::string& line) {
+        return processor.execute(std::get<Command>(parser.parse(line)));
+    };
+    CHECK(isSuccess(exec("mset a 1 b 2"), "OK"));
+    CHECK(isSuccess(exec("incr a"), "2"));
+    CHECK(isSuccess(exec("DECR b"), "1"));
+    CHECK(isSuccess(exec("MGET a b c"), "1) 2\n2) 1\n3) (nil)"));
+    CHECK(isSuccess(exec("dbsize"), "2"));
+    CHECK(isSuccess(exec("FLUSHDB"), "OK"));
+    CHECK(isSuccess(exec("SIZE"), "0"));
+}
+
 } // namespace
 
 int main()
@@ -437,6 +718,26 @@ int main()
         {"brief command sequence", briefCommandSequence},
         {"SET with empty value counts as an entry", setEmptyValueCountsAsEntry},
         {"values pass through unchanged", valuesPassThroughUnchanged},
+        {"PING replies PONG", pingRepliesPong},
+        {"INCR and DECR update storage", incrAndDecrUpdateStorage},
+        {"INCR and DECR on missing keys", incrAndDecrMissingKeys},
+        {"INCR and DECR reject invalid values", incrAndDecrRejectInvalidValues},
+        {"INCR and DECR numeric boundaries", incrAndDecrNumericBoundaries},
+        {"INCR and DECR argument checks", incrAndDecrArgumentChecks},
+        {"MGET returns numbered lines in order", mgetReturnsNumberedLinesInOrder},
+        {"MGET distinguishes empty from missing", mgetDistinguishesEmptyFromMissing},
+        {"MGET argument checks", mgetArgumentChecks},
+        {"MGET with many keys", mgetManyKeys},
+        {"MSET stores pairs", msetStoresPairs},
+        {"MSET rejects invalid input without writing", msetRejectsInvalidInputWithoutWriting},
+        {"MSET allows an empty value through the API", msetAllowsEmptyValueThroughTheApi},
+        {"DBSIZE matches SIZE", dbsizeMatchesSize},
+        {"FLUSHDB clears everything", flushdbClearsEverything},
+        {"INFO reports real figures", infoReportsRealFigures},
+        {"COMMANDS lists every usage", commandsListsEveryUsage},
+        {"HELP lists every command", helpListsEveryCommand},
+        {"QUIT ends the session without touching data", quitEndsTheSessionWithoutTouchingData},
+        {"Step 2 commands through the parser", step2CommandsThroughParser},
     };
 
     std::size_t failedTests = 0;

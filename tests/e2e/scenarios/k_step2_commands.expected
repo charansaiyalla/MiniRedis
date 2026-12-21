@@ -1,0 +1,53 @@
+MiniRedis - In-Memory Key-Value Store
+Type HELP for available commands.
+miniredis> PONG
+miniredis> OK
+miniredis> 1) Arjun
+2) Rahul
+3) (nil)
+miniredis> OK
+miniredis> 1) 
+2) (nil)
+miniredis> OK
+miniredis> 101
+miniredis> 101
+miniredis> OK
+miniredis> 9
+miniredis> 9
+miniredis> 1
+miniredis> -1
+miniredis> 7
+miniredis> 7
+miniredis> name:MiniRedis
+version:1.0.0
+keys:7
+data_bytes:68
+estimated_memory_bytes:720
+commands:18
+miniredis> SET key value
+GET key
+DELETE key
+EXISTS key
+MSET key value [key value ...]
+MGET key [key ...]
+INCR key
+DECR key
+SIZE
+DBSIZE
+CLEAR
+FLUSHDB
+PING
+INFO
+COMMANDS
+HELP
+QUIT
+EXIT
+miniredis> OK
+miniredis> 0
+miniredis> 1) (nil)
+2) (nil)
+miniredis> OK
+miniredis> Hyderabad
+miniredis> 1
+miniredis> 0
+miniredis> Session closed.

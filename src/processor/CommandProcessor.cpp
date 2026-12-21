@@ -1,30 +1,32 @@
 #include "processor/CommandProcessor.hpp"
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
+#include <vector>
+
+#include "parser/CommandTable.hpp"
+
+#ifndef MINIREDIS_VERSION
+#define MINIREDIS_VERSION "unknown"
+#endif
 
 namespace miniredis::processor {
 
 namespace {
 
 using miniredis::parser::Command;
+using miniredis::parser::CommandInfo;
 using miniredis::parser::CommandType;
+using miniredis::storage::IncrementError;
+using miniredis::storage::IncrementResult;
 
 constexpr std::string_view kNil = "(nil)";
-
-constexpr std::string_view kHelpText =
-    "Available commands (command names are case-insensitive):\n"
-    "  SET key value   Store value under key, replacing any existing value.\n"
-    "  GET key         Return the value stored under key, or (nil) if missing.\n"
-    "  DELETE key      Remove key. Returns 1 if it was removed, 0 if missing.\n"
-    "  EXISTS key      Returns 1 if key exists, 0 otherwise.\n"
-    "  SIZE            Return the number of stored keys.\n"
-    "  CLEAR           Remove all keys.\n"
-    "  HELP            Show this help message.\n"
-    "  EXIT            Quit MiniRedis.";
 
 CommandResult success(std::string message)
 {
@@ -36,43 +38,56 @@ CommandResult error(std::string message)
     return {CommandStatus::ERROR, std::move(message)};
 }
 
-std::string_view commandName(CommandType type)
+// HELP: one line per command from the shared table, the usage padded so the
+// descriptions line up.
+std::string helpText()
 {
-    switch (type) {
-    case CommandType::SET:    return "SET";
-    case CommandType::GET:    return "GET";
-    case CommandType::DELETE: return "DELETE";
-    case CommandType::EXISTS: return "EXISTS";
-    case CommandType::SIZE:   return "SIZE";
-    case CommandType::CLEAR:  return "CLEAR";
-    case CommandType::HELP:   return "HELP";
-    case CommandType::EXIT:   return "EXIT";
+    const auto table = miniredis::parser::commandTable();
+    std::size_t width = 0;
+    for (const CommandInfo& info : table) {
+        width = std::max(width, info.usage.size());
     }
-    return "UNKNOWN";
+    std::string text = "Available commands (command names are case-insensitive):";
+    for (const CommandInfo& info : table) {
+        text += "\n  ";
+        text += info.usage;
+        text.append(width - info.usage.size() + 3, ' ');
+        text += info.summary;
+    }
+    return text;
 }
 
-// Number of arguments each command requires, or nullopt for a CommandType
-// value outside the enumeration (only reachable via a bad cast).
-std::optional<std::size_t> expectedArgumentCount(CommandType type)
+// COMMANDS: the usage line of every command, from the same table.
+std::string commandList()
 {
-    switch (type) {
-    case CommandType::SET:
-        return 2;
-    case CommandType::GET:
-    case CommandType::DELETE:
-    case CommandType::EXISTS:
-        return 1;
-    case CommandType::SIZE:
-    case CommandType::CLEAR:
-    case CommandType::HELP:
-    case CommandType::EXIT:
-        return 0;
+    std::string text;
+    for (const CommandInfo& info : miniredis::parser::commandTable()) {
+        if (!text.empty()) {
+            text += '\n';
+        }
+        text += info.usage;
     }
-    return std::nullopt;
+    return text;
 }
 
-// Checks argument count and, for key-taking commands, that the key is
-// non-empty. Returns an ERROR result if the command is malformed.
+// INCR/DECR: the new value, or the reason nothing was changed.
+CommandResult incrementResult(const IncrementResult& result)
+{
+    if (const auto* value = std::get_if<std::int64_t>(&result)) {
+        return success(std::to_string(*value));
+    }
+    switch (std::get<IncrementError>(result)) {
+    case IncrementError::NotAnInteger:
+        return error("Value is not an integer or is out of range.");
+    case IncrementError::Overflow:
+        return error("Increment or decrement would overflow.");
+    }
+    return error("Unknown increment error.");
+}
+
+// Checks the argument count against the command's rule (from the shared
+// command table) and that every key is non-empty. Returns an ERROR result if
+// the command is malformed.
 //
 // Empty keys are rejected here rather than by catching the
 // std::invalid_argument StorageEngine would throw: it is an expected input
@@ -80,20 +95,23 @@ std::optional<std::size_t> expectedArgumentCount(CommandType type)
 // try/catch.
 std::optional<CommandResult> validate(const Command& command)
 {
-    const std::optional<std::size_t> expected = expectedArgumentCount(command.type);
-    if (!expected) {
+    const CommandInfo* info = miniredis::parser::findCommand(command.type);
+    if (info == nullptr) {
         return error("Unknown command type.");
     }
 
-    const std::string name(commandName(command.type));
+    const std::string name(info->name);
     const std::size_t actual = command.arguments.size();
-    if (actual != *expected) {
-        return error("Wrong number of arguments for " + name + ": expected " +
-                     std::to_string(*expected) + ", got " + std::to_string(actual) + '.');
+    const std::string expected = miniredis::parser::describeArgumentMismatch(info->rule, actual);
+    if (!expected.empty()) {
+        return error("Wrong number of arguments for " + name + ": expected " + expected + ", got " +
+                     std::to_string(actual) + '.');
     }
 
-    if (*expected > 0 && command.arguments.front().empty()) {
-        return error(name + " requires a non-empty key.");
+    for (std::size_t i = 0; i < actual; ++i) {
+        if (miniredis::parser::isKeyPosition(info->rule, i) && command.arguments[i].empty()) {
+            return error(name + " requires a non-empty key.");
+        }
     }
     return std::nullopt;
 }
@@ -137,17 +155,80 @@ CommandResult CommandProcessor::execute(const Command& command)
         return success(storage_.exists(args[0]) ? "1" : "0");
 
     case CommandType::SIZE:
+    case CommandType::DBSIZE:
         return success(std::to_string(storage_.size()));
 
     case CommandType::CLEAR:
+    case CommandType::FLUSHDB:
         storage_.clear();
         return success("OK");
 
     case CommandType::HELP:
-        return success(std::string(kHelpText));
+        return success(helpText());
 
     case CommandType::EXIT:
         return {CommandStatus::EXIT, "Exiting MiniRedis."};
+
+    case CommandType::QUIT:
+        // Ends the requesting session. In the native CLI the session is the
+        // whole program, so this stops it like EXIT; a server keeps running
+        // for its other clients.
+        return {CommandStatus::EXIT, "Session closed."};
+
+    case CommandType::PING:
+        return success("PONG");
+
+    case CommandType::INCR:
+        return incrementResult(storage_.incrementBy(args[0], 1));
+
+    case CommandType::DECR:
+        return incrementResult(storage_.incrementBy(args[0], -1));
+
+    case CommandType::MGET: {
+        // One numbered line per requested key, in the order given. A missing
+        // key shows (nil); an empty value shows nothing after "N) ".
+        std::string text;
+        for (std::size_t i = 0; i < args.size(); ++i) {
+            if (i > 0) {
+                text += '\n';
+            }
+            text += std::to_string(i + 1);
+            text += ") ";
+            if (const auto value = storage_.get(args[i])) {
+                text += *value;
+            } else {
+                text += kNil;
+            }
+        }
+        return success(std::move(text));
+    }
+
+    case CommandType::MSET: {
+        std::vector<std::pair<std::string, std::string>> pairs;
+        pairs.reserve(args.size() / 2);
+        for (std::size_t i = 0; i + 1 < args.size(); i += 2) {
+            pairs.emplace_back(args[i], args[i + 1]);
+        }
+        // All keys were validated above; setMany checks again before writing.
+        storage_.setMany(pairs);
+        return success("OK");
+    }
+
+    case CommandType::INFO: {
+        // Only figures the engine really has; the memory figure is labelled
+        // as an estimate in its field name.
+        const auto memory = storage_.memoryEstimate();
+        std::string text = "name:MiniRedis\nversion:";
+        text += MINIREDIS_VERSION;
+        text += "\nkeys:" + std::to_string(storage_.size());
+        text += "\ndata_bytes:" + std::to_string(memory.dataBytes);
+        text += "\nestimated_memory_bytes:" + std::to_string(memory.estimatedBytes);
+        text += "\ncommands:" + std::to_string(miniredis::parser::commandTable().size());
+        return success(std::move(text));
+    }
+
+    case CommandType::COMMANDS:
+        return success(commandList());
     }
 
     // Unreachable: validate() already rejected values outside the enum.

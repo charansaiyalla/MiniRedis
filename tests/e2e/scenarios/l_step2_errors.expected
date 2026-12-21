@@ -1,0 +1,25 @@
+MiniRedis - In-Memory Key-Value Store
+Type HELP for available commands.
+miniredis> Error: Wrong number of arguments for PING: expected 0, got 1. Usage: PING
+miniredis> Error: Wrong number of arguments for INCR: expected 1, got 0. Usage: INCR key
+miniredis> Error: Wrong number of arguments for MSET: expected an even number, at least 2, got 1. Usage: MSET key value [key value ...]
+miniredis> Error: Wrong number of arguments for MSET: expected an even number, at least 2, got 3. Usage: MSET key value [key value ...]
+miniredis> Error: Wrong number of arguments for MSET: expected an even number, at least 2, got 3. Usage: MSET key value [key value ...]
+miniredis> Error: Wrong number of arguments for MGET: expected at least 1, got 0. Usage: MGET key [key ...]
+miniredis> OK
+miniredis> Error: Value is not an integer or is out of range.
+miniredis> Error: Value is not an integer or is out of range.
+miniredis> MiniRedis
+miniredis> OK
+miniredis> Error: Increment or decrement would overflow.
+miniredis> 9223372036854775807
+miniredis> OK
+miniredis> Error: Increment or decrement would overflow.
+miniredis> -9223372036854775808
+miniredis> OK
+miniredis> Error: Value is not an integer or is out of range.
+miniredis> Error: Wrong number of arguments for DBSIZE: expected 0, got 1. Usage: DBSIZE
+miniredis> Error: Wrong number of arguments for FLUSHDB: expected 0, got 1. Usage: FLUSHDB
+miniredis> Error: Wrong number of arguments for QUIT: expected 0, got 1. Usage: QUIT
+miniredis> 4
+miniredis> Session closed.

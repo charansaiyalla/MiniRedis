@@ -10,7 +10,9 @@ namespace miniredis::processor {
 // Outcome category of an executed command.
 //   SUCCESS - the command ran; message holds its reply.
 //   ERROR   - the command was rejected; message explains why.
-//   EXIT    - the user asked to quit; the caller should stop its loop.
+//   EXIT    - the user ended the session (EXIT or QUIT); message holds the
+//             farewell. A caller serving one user (the CLI) stops its loop;
+//             a server ends only that client's session and keeps running.
 enum class CommandStatus {
     SUCCESS,
     ERROR,

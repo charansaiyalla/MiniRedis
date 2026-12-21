@@ -6,12 +6,22 @@ miniredis> Error: SET requires a key and a value. Usage: SET key value
 miniredis> 0
 miniredis> Error: Wrong number of arguments for SIZE: expected 0, got 1. Usage: SIZE
 miniredis> Available commands (command names are case-insensitive):
-  SET key value   Store value under key, replacing any existing value.
-  GET key         Return the value stored under key, or (nil) if missing.
-  DELETE key      Remove key. Returns 1 if it was removed, 0 if missing.
-  EXISTS key      Returns 1 if key exists, 0 otherwise.
-  SIZE            Return the number of stored keys.
-  CLEAR           Remove all keys.
-  HELP            Show this help message.
-  EXIT            Quit MiniRedis.
+  SET key value                    Store value under key, replacing any existing value.
+  GET key                          Return the value stored under key, or (nil) if missing.
+  DELETE key                       Remove key. Returns 1 if it was removed, 0 if missing.
+  EXISTS key                       Returns 1 if key exists, 0 otherwise.
+  MSET key value [key value ...]   Store several pairs. Values cannot be empty or contain spaces (use SET).
+  MGET key [key ...]               Return one numbered line per key: its value, or (nil) if missing.
+  INCR key                         Add 1 to the integer stored under key (missing counts as 0).
+  DECR key                         Subtract 1 from the integer stored under key (missing counts as 0).
+  SIZE                             Return the number of stored keys.
+  DBSIZE                           Same as SIZE.
+  CLEAR                            Remove all keys.
+  FLUSHDB                          Same as CLEAR.
+  PING                             Reply PONG if the database is responding.
+  INFO                             Show basic database information.
+  COMMANDS                         List all commands with their syntax.
+  HELP                             Show this help message.
+  QUIT                             End this session.
+  EXIT                             Quit MiniRedis.
 miniredis> Exiting MiniRedis.

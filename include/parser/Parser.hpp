@@ -7,7 +7,8 @@
 namespace miniredis::parser {
 
 // The commands MiniRedis understands. Names in user input are matched
-// case-insensitively against these.
+// case-insensitively; parser/CommandTable.hpp lists their names, syntax and
+// argument rules.
 enum class CommandType {
     SET,
     GET,
@@ -17,10 +18,22 @@ enum class CommandType {
     CLEAR,
     HELP,
     EXIT,
+    PING,
+    INCR,
+    DECR,
+    MGET,
+    MSET,
+    DBSIZE,
+    FLUSHDB,
+    INFO,
+    COMMANDS,
+    QUIT,
 };
 
 // A syntactically valid command. arguments holds exactly the operands the
-// command takes: SET -> {key, value}; GET/DELETE/EXISTS -> {key}; others -> {}.
+// command takes: SET -> {key, value}; GET/DELETE/EXISTS/INCR/DECR -> {key};
+// MGET -> {key, key, ...}; MSET -> {key, value, key, value, ...};
+// others -> {}.
 struct Command {
     CommandType type;
     std::vector<std::string> arguments;

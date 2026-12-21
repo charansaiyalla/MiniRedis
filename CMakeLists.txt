@@ -40,6 +40,7 @@ endif()
 add_library(
     miniredis_core STATIC
     src/cli/CLI.cpp
+    src/parser/CommandTable.cpp
     src/parser/Parser.cpp
     src/processor/CommandProcessor.cpp
     src/storage/StorageEngine.cpp
@@ -47,6 +48,8 @@ add_library(
 
 target_include_directories(miniredis_core PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(miniredis_core PRIVATE miniredis_warnings)
+# Reported by the INFO command; taken from project(VERSION ...).
+target_compile_definitions(miniredis_core PRIVATE MINIREDIS_VERSION="${PROJECT_VERSION}")
 
 # ---------------------------------------------------------------------------
 # Application
@@ -137,6 +140,8 @@ add_executable(
 )
 
 target_link_libraries(command_processor_tests PRIVATE miniredis_core miniredis_warnings)
+# The INFO test compares against the same project version the library reports.
+target_compile_definitions(command_processor_tests PRIVATE MINIREDIS_TEST_VERSION="${PROJECT_VERSION}")
 
 add_test(NAME CommandProcessor COMMAND command_processor_tests)
 
@@ -198,6 +203,8 @@ set(MINIREDIS_E2E_SCENARIOS
     h_exit_termination
     i_crlf_line_endings
     j_error_recovery
+    k_step2_commands
+    l_step2_errors
 )
 
 foreach(scenario IN LISTS MINIREDIS_E2E_SCENARIOS)

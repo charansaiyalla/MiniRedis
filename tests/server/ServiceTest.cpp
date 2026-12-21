@@ -81,6 +81,25 @@ void sizeClearHelpExit()
     CHECK(isSuccess(service.execute("SET kept 1"), "OK"));
     CHECK(isResult(service.execute("EXIT"), CommandStatus::EXIT, "Exiting MiniRedis."));
     CHECK(isSuccess(service.execute("GET kept"), "1"));
+    // QUIT likewise ends only the caller's session.
+    CHECK(isResult(service.execute("quit"), CommandStatus::EXIT, "Session closed."));
+    CHECK(isSuccess(service.execute("GET kept"), "1"));
+}
+
+void step2CommandsThroughService()
+{
+    miniredis::server::MiniRedisService service;
+    CHECK(isSuccess(service.execute("PING"), "PONG"));
+    CHECK(isSuccess(service.execute("MSET a 1 b 2"), "OK"));
+    CHECK(isSuccess(service.execute("INCR a"), "2"));
+    CHECK(isSuccess(service.execute("DECR b"), "1"));
+    CHECK(isSuccess(service.execute("MGET a b c"), "1) 2\n2) 1\n3) (nil)"));
+    CHECK(isSuccess(service.execute("DBSIZE"), "2"));
+    CHECK(isResult(service.execute("SET t x"), CommandStatus::SUCCESS, "OK"));
+    CHECK(isResult(service.execute("INCR t"), CommandStatus::ERROR,
+                   "Value is not an integer or is out of range."));
+    CHECK(isSuccess(service.execute("FLUSHDB"), "OK"));
+    CHECK(isSuccess(service.execute("DBSIZE"), "0"));
 }
 
 void parseErrorsUseParserMessages()
@@ -252,6 +271,7 @@ int main()
     const std::vector<std::pair<const char*, std::function<void()>>> tests = {
         {"SET, GET, DELETE and EXISTS", setGetDeleteExists},
         {"SIZE, CLEAR, HELP and EXIT", sizeClearHelpExit},
+        {"Step 2 commands through the service", step2CommandsThroughService},
         {"parse errors use the parser's messages", parseErrorsUseParserMessages},
         {"empty and spaced values", emptyAndSpacedValues},
         {"listKeys is sorted and includes values", listKeysSortedWithValues},

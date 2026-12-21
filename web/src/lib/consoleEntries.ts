@@ -28,7 +28,7 @@ export function displayText(entry: ConsoleEntry): string {
 
 // Commands that may change the stored data. After one of them succeeds the
 // dashboard and key browser reload from the server.
-const WRITE_COMMANDS = new Set(['SET', 'DELETE', 'CLEAR']);
+const WRITE_COMMANDS = new Set(['SET', 'MSET', 'INCR', 'DECR', 'DELETE', 'CLEAR', 'FLUSHDB']);
 
 export function isWriteCommand(commandLine: string): boolean {
   const name = commandLine.trimStart().split(/\s/, 1)[0] ?? '';

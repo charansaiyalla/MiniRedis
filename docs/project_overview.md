@@ -50,13 +50,14 @@ MiniRedis has no persistence: its data lives only as long as the process.
 | Persistence | RDB snapshots, append-only file | None |
 | Expiry and eviction | TTL, LRU/LFU eviction policies | None |
 | Scale | Replication, clustering | Single process |
-| Command set | Hundreds of commands | `SET`, `GET`, `DELETE`, `EXISTS`, `SIZE`, `CLEAR`, `HELP`, `EXIT` |
+| Command set | Hundreds of commands | 18: `SET`, `GET`, `DELETE`, `EXISTS`, `MSET`, `MGET`, `INCR`, `DECR`, `SIZE`, `DBSIZE`, `CLEAR`, `FLUSHDB`, `PING`, `INFO`, `COMMANDS`, `HELP`, `QUIT`, `EXIT` |
 
-Some MiniRedis commands also differ from the Redis command of a similar name. For example, Redis uses `DEL` and `DBSIZE` where MiniRedis uses `DELETE` and `SIZE`, and a MiniRedis `SET` value is the rest of the line rather than a quoted argument. **MiniRedis is not a Redis replacement and is not compatible with Redis clients.**
+Some MiniRedis commands also differ from the Redis command of a similar name. For example, Redis uses `DEL` where MiniRedis uses `DELETE`; a MiniRedis `SET` value is the rest of the line rather than a quoted argument; `MGET` prints numbered plain-text lines; and `PING` takes no message. `DBSIZE` and `FLUSHDB` are accepted as the Redis names for `SIZE` and `CLEAR`. **MiniRedis is not a Redis replacement and is not compatible with Redis clients.**
 
 ## What MiniRedis supports
 
-- The eight commands `SET`, `GET`, `DELETE`, `EXISTS`, `SIZE`, `CLEAR`, `HELP` and `EXIT` ([commands.md](commands.md)).
+- 18 commands ([commands.md](commands.md)): single-key `SET`, `GET`, `DELETE`, `EXISTS`; multi-key `MSET`, `MGET`; 64-bit counters `INCR`, `DECR`; `SIZE`/`DBSIZE`, `CLEAR`/`FLUSHDB`; `PING`, `INFO`, `COMMANDS`, `HELP`; and `QUIT`, `EXIT`.
+- An internal version number on every entry, updated by each write (not yet shown by any command).
 - Case-insensitive command names; case-sensitive keys and values.
 - Values that contain spaces, and empty values.
 - Clear error messages for unknown commands and wrong arguments, after which the session continues.

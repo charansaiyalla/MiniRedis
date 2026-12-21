@@ -46,7 +46,7 @@ A response of `200` means the command reached the engine. The `status` field the
 | --- | --- | --- | --- |
 | `success` | `output` | The command ran | The printed reply |
 | `error` | `error` | The engine rejected the command | `Error: <error>` |
-| `exit` | `output` | The command was `EXIT` | `Exiting MiniRedis.` |
+| `exit` | `output` | The command was `EXIT` or `QUIT` | `Exiting MiniRedis.` or `Session closed.` |
 
 Examples (real responses):
 
@@ -56,11 +56,16 @@ Examples (real responses):
 {"command":"GET missing"}          ->  {"output":"(nil)","status":"success"}
 {"command":"BOGUS"}                ->  {"error":"Unknown command 'BOGUS'. Type HELP for a list of commands.","status":"error"}
 {"command":"EXIT"}                 ->  {"output":"Exiting MiniRedis.","status":"exit"}
+{"command":"QUIT"}                 ->  {"output":"Session closed.","status":"exit"}
+{"command":"MGET username missing"} ->  {"output":"1) Charan\n2) (nil)","status":"success"}
+{"command":"INCR visits"}          ->  {"output":"1","status":"success"}
 ```
 
 Notes:
 
-- **EXIT does not stop the server.** The server is shared by every client, so `EXIT` only reports `"status":"exit"`. The web console shows the message and stays open.
+- **EXIT and QUIT do not stop the server.** The server is shared by every client, so both only report `"status":"exit"`. The web console shows the message and stays open.
+- Multi-line replies (`MGET`, `INFO`, `COMMANDS`, `HELP`) are one `output` string with `\n` between lines.
+- Every command in [commands.md](commands.md) is accepted, including `MSET`, `MGET`, `INCR`, `DECR`, `DBSIZE`, `FLUSHDB`, `PING`, `INFO` and `COMMANDS`.
 - An empty value is stored and returned as `""`. For example, `{"command":"SET empty "}` followed by `GET empty` returns `"output":""`.
 - Values keep their spaces exactly as sent, as in the CLI: everything after the single separator following the key is the value.
 - `(nil)` is ambiguous, as in the CLI: a missing key and a stored value `(nil)` look the same. Use `EXISTS` to tell them apart.

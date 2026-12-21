@@ -163,6 +163,27 @@ void helpAndExit()
     // The shared server keeps running, with its data.
     CHECK(get("/api/health").status == 200);
     CHECK(succeeded(command("GET survives"), "1"));
+
+    // QUIT is reported the same way and does not stop the server either.
+    const Reply quitReply = command("QUIT");
+    CHECK(quitReply.status == 200);
+    CHECK(quitReply.body == (json{{"status", "exit"}, {"output", "Session closed."}}));
+    CHECK(succeeded(command("GET survives"), "1"));
+}
+
+void step2CommandsOverHttp()
+{
+    reset();
+    CHECK(succeeded(command("PING"), "PONG"));
+    CHECK(succeeded(command("MSET a 1 b 2"), "OK"));
+    CHECK(succeeded(command("INCR a"), "2"));
+    CHECK(succeeded(command("MGET a b c"), "1) 2\n2) 2\n3) (nil)"));
+    CHECK(succeeded(command("DBSIZE"), "2"));
+    CHECK(failedWith(command("MSET a"),
+                     "Wrong number of arguments for MSET: expected an even number, at least 2, got 1. "
+                     "Usage: MSET key value [key value ...]"));
+    CHECK(succeeded(command("FLUSHDB"), "OK"));
+    CHECK(succeeded(command("DBSIZE"), "0"));
 }
 
 void invalidCommands()
@@ -366,6 +387,7 @@ int main()
         {"DELETE and EXISTS", deleteAndExists},
         {"SIZE and CLEAR", sizeAndClear},
         {"HELP and EXIT", helpAndExit},
+        {"Step 2 commands over HTTP", step2CommandsOverHttp},
         {"invalid commands return the engine's errors", invalidCommands},
         {"malformed requests are rejected", malformedRequests},
         {"empty keys and empty values", emptyKeysAndValues},

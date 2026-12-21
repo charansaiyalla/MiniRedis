@@ -1,6 +1,5 @@
 #include "parser/Parser.hpp"
 
-#include <array>
 #include <cctype>
 #include <cstddef>
 #include <string>
@@ -8,57 +7,17 @@
 #include <utility>
 #include <vector>
 
+#include "parser/CommandTable.hpp"
+
 namespace miniredis::parser {
 
 namespace {
-
-struct CommandSpec {
-    std::string_view name; // canonical upper-case spelling
-    CommandType type;
-    std::string_view usage;
-};
-
-constexpr std::array<CommandSpec, 8> kCommands{{
-    {"SET", CommandType::SET, "SET key value"},
-    {"GET", CommandType::GET, "GET key"},
-    {"DELETE", CommandType::DELETE, "DELETE key"},
-    {"EXISTS", CommandType::EXISTS, "EXISTS key"},
-    {"SIZE", CommandType::SIZE, "SIZE"},
-    {"CLEAR", CommandType::CLEAR, "CLEAR"},
-    {"HELP", CommandType::HELP, "HELP"},
-    {"EXIT", CommandType::EXIT, "EXIT"},
-}};
 
 // <cctype> functions are undefined for negative char values (e.g. UTF-8
 // bytes when char is signed), so always go through unsigned char.
 bool isSpace(char c)
 {
     return std::isspace(static_cast<unsigned char>(c)) != 0;
-}
-
-char toUpper(char c)
-{
-    return static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-}
-
-std::string toUpper(std::string_view text)
-{
-    std::string result(text);
-    for (char& c : result) {
-        c = toUpper(c);
-    }
-    return result;
-}
-
-const CommandSpec* findCommand(std::string_view name)
-{
-    const std::string upper = toUpper(name);
-    for (const CommandSpec& spec : kCommands) {
-        if (spec.name == upper) {
-            return &spec;
-        }
-    }
-    return nullptr;
 }
 
 // Walks the input left to right, handing out whitespace-separated tokens.
@@ -102,25 +61,25 @@ private:
     std::size_t pos_ = 0;
 };
 
-ParseError usageError(const CommandSpec& spec, std::string_view problem)
+ParseError usageError(const CommandInfo& info, std::string_view problem)
 {
     std::string message(problem);
     message += " Usage: ";
-    message += spec.usage;
+    message += info.usage;
     return ParseError{std::move(message)};
 }
 
-ParseResult parseSet(const CommandSpec& spec, Scanner& scanner)
+ParseResult parseSet(const CommandInfo& info, Scanner& scanner)
 {
     const std::string_view key = scanner.nextToken();
     if (key.empty()) {
-        return usageError(spec, "SET requires a key and a value.");
+        return usageError(info, "SET requires a key and a value.");
     }
     // The value is everything after the single separator that follows the
     // key, kept byte-for-byte. Extra spaces belong to the value rather than
     // being collapsed, so "SET k  v" stores " v" and "SET k " stores "".
     if (scanner.atEnd()) {
-        return usageError(spec, "SET requires a value after the key.");
+        return usageError(info, "SET requires a value after the key.");
     }
     const std::string_view value = scanner.restAfterSeparator();
     // Built element by element rather than from a braced list: the elements
@@ -130,10 +89,13 @@ ParseResult parseSet(const CommandSpec& spec, Scanner& scanner)
     arguments.reserve(2);
     arguments.emplace_back(key);
     arguments.emplace_back(value);
-    return Command{spec.type, std::move(arguments)};
+    return Command{info.type, std::move(arguments)};
 }
 
-ParseResult parseFixedArity(const CommandSpec& spec, Scanner& scanner, std::size_t expected)
+// Every command except SET: the arguments are the whitespace-separated
+// tokens after the name, so they are never empty and never contain
+// whitespace. Their number is checked against the command's ArgumentRule.
+ParseResult parseTokens(const CommandInfo& info, Scanner& scanner)
 {
     std::vector<std::string> arguments;
     for (std::string_view token = scanner.nextToken(); !token.empty();
@@ -141,17 +103,18 @@ ParseResult parseFixedArity(const CommandSpec& spec, Scanner& scanner, std::size
         arguments.emplace_back(token);
     }
 
-    if (arguments.size() != expected) {
+    const std::string expected = describeArgumentMismatch(info.rule, arguments.size());
+    if (!expected.empty()) {
         std::string problem = "Wrong number of arguments for ";
-        problem += spec.name;
+        problem += info.name;
         problem += ": expected ";
-        problem += std::to_string(expected);
+        problem += expected;
         problem += ", got ";
         problem += std::to_string(arguments.size());
         problem += '.';
-        return usageError(spec, problem);
+        return usageError(info, problem);
     }
-    return Command{spec.type, std::move(arguments)};
+    return Command{info.type, std::move(arguments)};
 }
 
 } // namespace
@@ -165,29 +128,18 @@ ParseResult Parser::parse(const std::string& input) const
         return ParseError{"Empty command. Type HELP for a list of commands."};
     }
 
-    const CommandSpec* spec = findCommand(name);
-    if (spec == nullptr) {
+    const CommandInfo* info = findCommand(name);
+    if (info == nullptr) {
         std::string message = "Unknown command '";
         message += name;
         message += "'. Type HELP for a list of commands.";
         return ParseError{std::move(message)};
     }
 
-    switch (spec->type) {
-    case CommandType::SET:
-        return parseSet(*spec, scanner);
-    case CommandType::GET:
-    case CommandType::DELETE:
-    case CommandType::EXISTS:
-        return parseFixedArity(*spec, scanner, 1);
-    case CommandType::SIZE:
-    case CommandType::CLEAR:
-    case CommandType::HELP:
-    case CommandType::EXIT:
-        return parseFixedArity(*spec, scanner, 0);
+    if (info->rule == ArgumentRule::KeyAndValue) {
+        return parseSet(*info, scanner);
     }
-    // Unreachable: every enumerator is handled above (and -Wswitch checks it).
-    return ParseError{"Internal parser error: unhandled command."};
+    return parseTokens(*info, scanner);
 }
 
 } // namespace miniredis::parser

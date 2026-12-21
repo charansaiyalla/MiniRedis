@@ -4,6 +4,7 @@
 // CHECK instead of assert() (which NDEBUG would compile out), one function per
 // test, and a non-zero exit code on failure so CTest reports it.
 
+#include "parser/CommandTable.hpp"
 #include "parser/Parser.hpp"
 
 #include <cstddef>
@@ -356,6 +357,182 @@ void malformedInputNeverThrows()
     }
 }
 
+// --- Step 2 commands ---------------------------------------------------------------
+
+bool hasExactError(const ParseResult& result, const std::string& message)
+{
+    const auto* error = std::get_if<ParseError>(&result);
+    return error != nullptr && error->message == message;
+}
+
+void validZeroArgumentStep2Commands()
+{
+    CHECK(isCommand(parse("PING"), CommandType::PING, {}));
+    CHECK(isCommand(parse("DBSIZE"), CommandType::DBSIZE, {}));
+    CHECK(isCommand(parse("FLUSHDB"), CommandType::FLUSHDB, {}));
+    CHECK(isCommand(parse("INFO"), CommandType::INFO, {}));
+    CHECK(isCommand(parse("COMMANDS"), CommandType::COMMANDS, {}));
+    CHECK(isCommand(parse("QUIT"), CommandType::QUIT, {}));
+}
+
+void zeroArgumentStep2CommandsRejectArguments()
+{
+    CHECK(hasExactError(parse("PING hello"),
+                        "Wrong number of arguments for PING: expected 0, got 1. Usage: PING"));
+    CHECK(hasExactError(parse("DBSIZE a b"),
+                        "Wrong number of arguments for DBSIZE: expected 0, got 2. Usage: DBSIZE"));
+    CHECK(isError(parse("FLUSHDB now"), {"FLUSHDB", "expected 0, got 1"}));
+    CHECK(isError(parse("INFO all"), {"INFO", "expected 0, got 1"}));
+    CHECK(isError(parse("COMMANDS x"), {"COMMANDS", "expected 0, got 1"}));
+    CHECK(isError(parse("QUIT now"), {"QUIT", "expected 0, got 1"}));
+}
+
+void incrAndDecr()
+{
+    CHECK(isCommand(parse("INCR page:views"), CommandType::INCR, {"page:views"}));
+    CHECK(isCommand(parse("DECR counter"), CommandType::DECR, {"counter"}));
+    CHECK(hasExactError(parse("INCR"),
+                        "Wrong number of arguments for INCR: expected 1, got 0. Usage: INCR key"));
+    CHECK(hasExactError(parse("DECR a b"),
+                        "Wrong number of arguments for DECR: expected 1, got 2. Usage: DECR key"));
+    // An amount is not part of the syntax (there is no INCRBY).
+    CHECK(isError(parse("INCR counter 5"), {"expected 1, got 2"}));
+}
+
+void mgetKeysInOrder()
+{
+    CHECK(isCommand(parse("MGET user:101"), CommandType::MGET, {"user:101"}));
+    CHECK(isCommand(parse("MGET user:101 user:102 user:103"), CommandType::MGET,
+                    {"user:101", "user:102", "user:103"}));
+    // Order and duplicates are kept as typed.
+    CHECK(isCommand(parse("MGET b a b"), CommandType::MGET, {"b", "a", "b"}));
+    CHECK(hasExactError(parse("MGET"),
+                        "Wrong number of arguments for MGET: expected at least 1, got 0. Usage: MGET key [key ...]"));
+    CHECK(isError(parse("MGET    "), {"expected at least 1, got 0"}));
+}
+
+void msetPairs()
+{
+    CHECK(isCommand(parse("MSET user:101 Arjun"), CommandType::MSET, {"user:101", "Arjun"}));
+    CHECK(isCommand(parse("MSET user:101 Arjun user:102 Rahul"), CommandType::MSET,
+                    {"user:101", "Arjun", "user:102", "Rahul"}));
+    CHECK(isCommand(parse("MSET k v k w"), CommandType::MSET, {"k", "v", "k", "w"}));
+}
+
+void msetRejectsIncompletePairs()
+{
+    const std::string usage = " Usage: MSET key value [key value ...]";
+    CHECK(hasExactError(parse("MSET"),
+                        "Wrong number of arguments for MSET: expected an even number, at least 2, got 0." + usage));
+    CHECK(hasExactError(parse("MSET onlykey"),
+                        "Wrong number of arguments for MSET: expected an even number, at least 2, got 1." + usage));
+    CHECK(hasExactError(parse("MSET a 1 b"),
+                        "Wrong number of arguments for MSET: expected an even number, at least 2, got 3." + usage));
+    // Values are single tokens: a value with a space becomes extra arguments.
+    CHECK(isError(parse("MSET greeting hello world"), {"got 3"}));
+    // There is no way to write an empty value; a trailing space adds nothing.
+    CHECK(isError(parse("MSET key "), {"got 1"}));
+}
+
+void step2WhitespaceHandling()
+{
+    CHECK(isCommand(parse("  MSET\ta 1   b\t\t2  "), CommandType::MSET, {"a", "1", "b", "2"}));
+    CHECK(isCommand(parse("MGET  x \t y "), CommandType::MGET, {"x", "y"}));
+    CHECK(isCommand(parse("\tINCR   n  "), CommandType::INCR, {"n"}));
+    CHECK(isCommand(parse("PING   "), CommandType::PING, {}));
+    CHECK(isCommand(parse("QUIT\r"), CommandType::QUIT, {}));
+}
+
+void step2CommandNamesAreCaseInsensitive()
+{
+    CHECK(isCommand(parse("ping"), CommandType::PING, {}));
+    CHECK(isCommand(parse("Incr Key"), CommandType::INCR, {"Key"}));
+    CHECK(isCommand(parse("dEcR KEY"), CommandType::DECR, {"KEY"}));
+    CHECK(isCommand(parse("mget A a"), CommandType::MGET, {"A", "a"}));
+    CHECK(isCommand(parse("mSeT K V"), CommandType::MSET, {"K", "V"}));
+    CHECK(isCommand(parse("dbsize"), CommandType::DBSIZE, {}));
+    CHECK(isCommand(parse("FlushDB"), CommandType::FLUSHDB, {}));
+    CHECK(isCommand(parse("info"), CommandType::INFO, {}));
+    CHECK(isCommand(parse("Commands"), CommandType::COMMANDS, {}));
+    CHECK(isCommand(parse("quit"), CommandType::QUIT, {}));
+}
+
+void setRuleUnchangedByStep2()
+{
+    // SET still takes the rest of the line verbatim, unlike MSET.
+    CHECK(isCommand(parse("SET greeting hello world"), CommandType::SET, {"greeting", "hello world"}));
+    CHECK(isCommand(parse("SET k  two  spaces "), CommandType::SET, {"k", " two  spaces "}));
+    CHECK(isCommand(parse("SET empty "), CommandType::SET, {"empty", ""}));
+    CHECK(isCommand(parse("SET mset MSET a b"), CommandType::SET, {"mset", "MSET a b"}));
+}
+
+void keysNamedLikeStep2Commands()
+{
+    CHECK(isCommand(parse("GET PING"), CommandType::GET, {"PING"}));
+    CHECK(isCommand(parse("MGET MGET mget QUIT"), CommandType::MGET, {"MGET", "mget", "QUIT"}));
+    CHECK(isCommand(parse("MSET INFO COMMANDS"), CommandType::MSET, {"INFO", "COMMANDS"}));
+    CHECK(isCommand(parse("INCR INCR"), CommandType::INCR, {"INCR"}));
+}
+
+void similarButUnknownNames()
+{
+    CHECK(hasExactError(parse("PONG"), "Unknown command 'PONG'. Type HELP for a list of commands."));
+    CHECK(isError(parse("INCRBY a 5"), {"Unknown command 'INCRBY'"}));
+    CHECK(isError(parse("FLUSHALL"), {"Unknown command 'FLUSHALL'"}));
+    CHECK(isError(parse("COMMAND"), {"Unknown command 'COMMAND'"}));
+    CHECK(isError(parse("M GET a"), {"Unknown command 'M'"}));
+}
+
+void largeMgetAndMset()
+{
+    std::string mget = "MGET";
+    std::string mset = "MSET";
+    std::vector<std::string> keys;
+    std::vector<std::string> pairs;
+    for (int i = 0; i < 10'000; ++i) {
+        const std::string key = "key" + std::to_string(i);
+        mget += ' ' + key;
+        mset += ' ' + key + " v" + std::to_string(i);
+        keys.push_back(key);
+        pairs.push_back(key);
+        pairs.push_back("v" + std::to_string(i));
+    }
+    CHECK(isCommand(parse(mget), CommandType::MGET, keys));
+    CHECK(isCommand(parse(mset), CommandType::MSET, pairs));
+    CHECK(isError(parse(mset + " dangling"), {"got 20001"}));
+}
+
+void commandTableIsConsistent()
+{
+    using miniredis::parser::commandTable;
+    using miniredis::parser::findCommand;
+    const auto table = commandTable();
+    CHECK(table.size() == 18);
+    for (std::size_t i = 0; i < table.size(); ++i) {
+        const auto& info = table[i];
+        // Every row is reachable by name and by type, and its usage starts
+        // with its name.
+        CHECK(findCommand(info.name) == &info);
+        CHECK(findCommand(info.type) == &info);
+        CHECK(info.usage.starts_with(info.name));
+        CHECK(!info.summary.empty());
+        for (std::size_t j = i + 1; j < table.size(); ++j) {
+            CHECK(table[j].type != info.type);
+            CHECK(table[j].name != info.name);
+        }
+        // The parser accepts each usage line, without its optional
+        // "[...]" repetition part.
+        const std::string required(info.usage.substr(0, info.usage.find(" [")));
+        CHECK(std::holds_alternative<Command>(parse(required)));
+    }
+    // Every enumerator has a row (the enum's last value is QUIT).
+    for (int t = 0; t <= static_cast<int>(CommandType::QUIT); ++t) {
+        CHECK(findCommand(static_cast<CommandType>(t)) != nullptr);
+    }
+    CHECK(findCommand(static_cast<CommandType>(999)) == nullptr);
+    CHECK(findCommand("nope") == nullptr);
+}
+
 } // namespace
 
 int main()
@@ -395,6 +572,19 @@ int main()
         {"very long input", veryLongInput},
         {"keys named like commands", keysNamedLikeCommands},
         {"malformed input never throws", malformedInputNeverThrows},
+        {"valid zero-argument Step 2 commands", validZeroArgumentStep2Commands},
+        {"zero-argument Step 2 commands reject arguments", zeroArgumentStep2CommandsRejectArguments},
+        {"INCR and DECR", incrAndDecr},
+        {"MGET keys in order", mgetKeysInOrder},
+        {"MSET pairs", msetPairs},
+        {"MSET rejects incomplete pairs", msetRejectsIncompletePairs},
+        {"Step 2 whitespace handling", step2WhitespaceHandling},
+        {"Step 2 command names are case-insensitive", step2CommandNamesAreCaseInsensitive},
+        {"SET rule unchanged by Step 2", setRuleUnchangedByStep2},
+        {"keys named like Step 2 commands", keysNamedLikeStep2Commands},
+        {"similar but unknown names", similarButUnknownNames},
+        {"large MGET and MSET", largeMgetAndMset},
+        {"command table is consistent", commandTableIsConsistent},
     };
 
     std::size_t failedTests = 0;

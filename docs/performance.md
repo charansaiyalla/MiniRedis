@@ -85,9 +85,22 @@ The layers, measured in-process with short commands: parse ≈ 0.12 µs, execute
 
 ## 8. Memory observations
 
-- **About 100 bytes per entry for short keys and values.** That is an 80-byte hash node plus about 23 bytes of bucket arrays. Each key or value longer than 15 bytes adds its own heap block. The operating system charges about 15–20% more because of heap overhead.
+- **About 110 bytes per entry for short keys and values** (since Step 2). That is an 88-byte hash node (the key, the value and the entry's 8-byte version number) plus about 23 bytes of bucket arrays. Each key or value longer than 15 bytes adds its own heap block. The operating system charges about 15–20% more because of heap overhead. Before Step 2 the node was 80 bytes and the total about 103 bytes; see [Step 2 memory re-measurement](#step-2-memory-re-measurement).
 - **Memory follows the peak, not the current size.** Deleted entries' memory stays with the C runtime heap for reuse, and `clear()` keeps the bucket array. After clearing 1,000,000 entries, the process still holds about 80–90 MiB.
 - **Rehashing.** The hash table rehashes 17 times on the way to 1,000,000 entries; the load factor stays between about 0.5 and 1.0. Rehashing costs about 35% of the total time needed to build a 1,000,000-entry store, plus occasional pauses of hundreds of milliseconds. This was measured on a mirror map with and without `reserve()`; `StorageEngine` has no `reserve`.
+
+### Step 2 memory re-measurement
+
+Step 2 stores an `Entry` (value plus a 64-bit version) instead of a bare value. Only the memory section of the benchmark was re-run (Release, same machine, one run, raw output in [benchmark_results/step2_memory.md](benchmark_results/step2_memory.md)). The latency and throughput figures above were **not** re-measured.
+
+| Profile | Entries | Requested bytes per entry, Phase 14 | Requested bytes per entry, Step 2 | Change |
+|---|---:|---:|---:|---:|
+| short (8/8) | 1,000,000 | 102.8 | 110.8 | +8.0 |
+| short (8/8) | 100,000 | 107.3 | 115.3 | +8.0 |
+| medium (32/128) | 1,000,000 | 264.8 | 272.8 | +8.0 |
+| medium (32/128) | 100,000 | 269.3 | 277.3 | +8.0 |
+
+The increase is exactly the 8 bytes of the version field, as expected: the mirror-map insert after `reserve(N)` now requests 88 bytes per entry instead of 80. Allocations per entry are unchanged (1 for short, 3 for medium). Process private bytes vary between runs by more than 8 bytes per entry, so they are not used for this comparison.
 
 ## 9. Bottlenecks identified
 
