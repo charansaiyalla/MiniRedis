@@ -219,3 +219,47 @@ sequenceDiagram
   - The constraint is documented in the headers (`CommandProcessor.hpp`, `CLI.hpp`).
 
 No formal design-pattern framework is used. The structure is a straightforward layered design with constructor injection.
+
+## F. Web GUI and HTTP server
+
+The web GUI adds a second front end next to the CLI. It changes none of the four layers. The only addition to `StorageEngine` is two read-only methods, `entries()` and `memoryEstimate()`.
+
+```mermaid
+flowchart LR
+    Browser(["Browser<br/>React GUI (web/)"])
+    Http["HttpServer<br/>miniredis::server"]
+    Service["MiniRedisService<br/>miniredis::server"]
+    Parser["Parser"]
+    Processor["CommandProcessor"]
+    Storage["StorageEngine"]
+    User(["User / script"])
+    CLI["CLI"]
+
+    Browser -- "JSON over HTTP" --> Http
+    Http --> Service
+    Service -- "raw line" --> Parser
+    Service -- "Command" --> Processor
+    Processor --> Storage
+    Service -- "entries(), size(), memoryEstimate()" --> Storage
+
+    User -- "stdin" --> CLI
+    CLI --> Parser
+    CLI --> Processor
+```
+
+The diagram shows the shared *code*. At run time, `MiniRedis` (the CLI) and `MiniRedisServer` are separate processes, each with its own `StorageEngine`.
+
+- **`MiniRedisService`** (`include/server/MiniRedisService.hpp`) plays the role the CLI plays for a terminal: it owns one `StorageEngine`, `Parser` and `CommandProcessor`, and turns a command line into a `CommandResult` with the same parse-then-execute steps as `CLI::handleLine`. Every public method holds one `std::mutex`, so concurrent HTTP requests reach the single-threaded engine one at a time. It has no HTTP code and is tested without a network.
+- **`HttpServer`** (`include/server/HttpServer.hpp`) maps HTTP routes to service calls and converts results to JSON. It also handles CORS, request validation and error responses. cpp-httplib and nlohmann/json appear only in `HttpServer.cpp`; the header uses the pimpl idiom, so nothing else depends on them.
+- **`ServerConfig`** reads `MINIREDIS_HOST`, `PORT` and `MINIREDIS_ALLOWED_ORIGINS`.
+- **`src/server_main.cpp`** is the composition root of `MiniRedisServer`. It creates the service first and the server second, so the service outlives the server.
+- **The browser** holds no data of its own. `web/src/api/client.ts` is the only module that calls the API; every figure and entry on screen is the last server response. See [web_gui.md](web_gui.md) and [api.md](api.md).
+
+Design choices and their trade-offs:
+
+| Choice | Reason | Trade-off |
+| --- | --- | --- |
+| One global mutex | Simplest correct way to share a non-thread-safe engine | No parallelism between requests |
+| `EXIT` does not stop the server | The server is shared, so one client must not end everyone's session | Differs from the CLI, which stops on EXIT |
+| Server option OFF by default | The CLI, tests and benchmarks stay offline, with no third-party code | Building the server needs `-DMINIREDIS_BUILD_SERVER=ON` and a download |
+| Key listing capped at 1000 | Bounded response size | No paging yet |

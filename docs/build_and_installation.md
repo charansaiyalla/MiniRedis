@@ -66,6 +66,7 @@ cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
 |---|---|---|
 | `CMAKE_BUILD_TYPE` | `Debug` (set by the project when empty) | `Debug`: no optimisation, with debug info. `Release`: `-O3 -DNDEBUG` with GCC. |
 | `MINIREDIS_BUILD_BENCHMARKS` | `ON` | Builds the `miniredis_bench` executable from `benchmarks/`. Turn it off with `-DMINIREDIS_BUILD_BENCHMARKS=OFF` to skip it. It is never part of the test suite. |
+| `MINIREDIS_BUILD_SERVER` | `OFF` | Builds `MiniRedisServer`, the HTTP API for the web GUI, and its `HttpApi` test. Configuring downloads two header-only libraries, so it needs internet access the first time. See [Web GUI and HTTP server](#web-gui-and-http-server). |
 
 The C++ standard is fixed in `CMakeLists.txt` (C++20, required, without compiler extensions). It cannot be changed from the command line. Every target compiles with `-Wall -Wextra -Wpedantic` (or `/W4 /permissive-` with MSVC), through the `miniredis_warnings` interface target. `compile_commands.json` is generated in the build directory for editors and tools.
 
@@ -85,6 +86,8 @@ Build individual targets:
 | `MiniRedis` | The application, `build/MiniRedis.exe` |
 | `storage_engine_tests`, `parser_tests`, `command_processor_tests`, `cli_tests`, `stress_tests` | Test executables in `build/` |
 | `miniredis_bench` | Benchmark executable, `build/benchmarks/miniredis_bench.exe` (only when `MINIREDIS_BUILD_BENCHMARKS` is `ON`) |
+| `miniredis_service`, `service_tests` | Thread-safe service layer used by the server, and its tests (always built; no third-party code) |
+| `MiniRedisServer`, `http_api_tests` | HTTP server and its API tests (only when `MINIREDIS_BUILD_SERVER` is `ON`) |
 
 ```powershell
 cmake --build build --target MiniRedis
@@ -126,6 +129,56 @@ Benchmarks (Release build):
 ```
 
 Details are in [testing.md](testing.md) and [performance.md](performance.md).
+
+## Web GUI and HTTP server
+
+The web GUI needs two programs: `MiniRedisServer` (C++) and the frontend in `web/` (Node.js).
+
+### Backend: MiniRedisServer
+
+```powershell
+cmake -S . -B build-server -G Ninja -DMINIREDIS_BUILD_SERVER=ON
+cmake --build build-server
+.\build-server\MiniRedisServer.exe
+```
+
+Expected output:
+
+```
+MiniRedisServer listening on http://127.0.0.1:8080
+Allowed browser origins: http://localhost:5173 http://127.0.0.1:5173
+Data is kept in memory only and is lost when the server stops.
+```
+
+Press Ctrl+C to stop it. Settings come from environment variables; see [api.md](api.md#configuration). In PowerShell:
+
+```powershell
+$env:PORT = "9000"; .\build-server\MiniRedisServer.exe
+```
+
+About the two libraries:
+
+- Configuring with the option downloads [cpp-httplib](https://github.com/yhirose/cpp-httplib) 0.72.0 and [nlohmann/json](https://github.com/nlohmann/json) 3.12.0 into `build-server/_deps/`. Each file is checked against a pinned SHA-256 hash. The pins are in `cmake/MiniRedisServerDependencies.cmake`. For an offline build, place the two files at the paths named there.
+- Both are compiled as system headers, so the project's strict warning flags apply only to MiniRedis code.
+- cpp-httplib's README lists MinGW as "neither supported nor tested". With MinGW-w64 GCC 16.2, the project builds it with `_WIN32_WINNT=0x0A00` (Windows 10 APIs), `NOGDI`, `WIN32_LEAN_AND_MEAN` and `NOMINMAX`, and links `ws2_32`. `NOGDI` is needed because the Windows GDI header defines an `ERROR` macro that would clash with `CommandStatus::ERROR`. All API tests pass with this setup.
+- On Linux, the Dockerfile builds the server with Ubuntu 24.04's GCC. That build has not been run on the development machine, where Docker was unavailable.
+
+### Frontend: web/
+
+Requires Node.js 22.18 or newer (verified with 22.20) and npm.
+
+```powershell
+cd web
+npm ci          # exact versions from package-lock.json
+npm run dev     # http://localhost:5173
+```
+
+Other scripts:
+- `npm run build`: strict type-check, then a production build in `web/dist/`;
+- `npm test`: unit tests;
+- `npm run typecheck`: the type-check alone.
+
+The API address is read from `VITE_API_BASE_URL` (see `web/.env.example`) and defaults to `http://localhost:8080`. More: [web_gui.md](web_gui.md). Deployment: [deployment.md](deployment.md).
 
 ## Troubleshooting
 

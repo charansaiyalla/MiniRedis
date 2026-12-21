@@ -4,6 +4,8 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace miniredis::storage {
 
@@ -37,6 +39,25 @@ public:
 
     // Removes all entries.
     void clear();
+
+    // Returns a copy of every stored key-value pair, in unspecified order.
+    // Read-only: the copies are independent of the store, so callers can
+    // neither observe later changes through them nor modify the store.
+    [[nodiscard]] std::vector<std::pair<std::string, std::string>> entries() const;
+
+    // Approximate heap memory used by the stored data, for monitoring.
+    //   dataBytes      - exact sum of key and value lengths (the payload).
+    //   estimatedBytes - an ESTIMATE of the memory the container uses: one
+    //                    hash node per entry, heap blocks for strings too long
+    //                    to be stored inline (from their real capacities) and
+    //                    the bucket array. Allocator bookkeeping, alignment
+    //                    and memory already freed but kept by the heap are not
+    //                    included, so this is not a physical RAM measurement.
+    struct MemoryEstimate {
+        std::size_t dataBytes = 0;
+        std::size_t estimatedBytes = 0;
+    };
+    [[nodiscard]] MemoryEstimate memoryEstimate() const;
 
 private:
     std::unordered_map<std::string, std::string> data_;

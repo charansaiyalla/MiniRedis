@@ -1,0 +1,79 @@
+#include "server/ServerConfig.hpp"
+
+#include <cctype>
+#include <charconv>
+#include <string_view>
+
+namespace miniredis::server {
+
+namespace {
+
+std::string trim(std::string_view text)
+{
+    const auto isSpace = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
+    while (!text.empty() && isSpace(text.front())) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && isSpace(text.back())) {
+        text.remove_suffix(1);
+    }
+    return std::string(text);
+}
+
+std::vector<std::string> splitOrigins(const std::string& list)
+{
+    std::vector<std::string> origins;
+    std::size_t start = 0;
+    while (start <= list.size()) {
+        const std::size_t comma = list.find(',', start);
+        const std::size_t end = comma == std::string::npos ? list.size() : comma;
+        std::string origin = trim(std::string_view(list).substr(start, end - start));
+        // Browsers send origins without a trailing slash.
+        while (!origin.empty() && origin.back() == '/') {
+            origin.pop_back();
+        }
+        if (!origin.empty()) {
+            origins.push_back(std::move(origin));
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    return origins;
+}
+
+} // namespace
+
+ConfigResult configFromEnvironment(
+    const std::function<std::optional<std::string>(const std::string&)>& lookup)
+{
+    ServerConfig config;
+
+    if (const auto host = lookup("MINIREDIS_HOST")) {
+        const std::string value = trim(*host);
+        if (value.empty()) {
+            return {std::nullopt, "MINIREDIS_HOST must not be empty"};
+        }
+        config.host = value;
+    }
+
+    if (const auto port = lookup("PORT")) {
+        const std::string value = trim(*port);
+        int parsed = 0;
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+        if (value.empty() || error != std::errc{} || end != value.data() + value.size() || parsed < 0 ||
+            parsed > 65535) {
+            return {std::nullopt, "PORT must be a number between 0 and 65535, got '" + value + "'"};
+        }
+        config.port = parsed;
+    }
+
+    if (const auto origins = lookup("MINIREDIS_ALLOWED_ORIGINS")) {
+        config.allowedOrigins = splitOrigins(*origins);
+    }
+
+    return {config, ""};
+}
+
+} // namespace miniredis::server

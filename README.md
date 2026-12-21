@@ -4,7 +4,7 @@ An educational, Redis-inspired in-memory key-value store written from scratch in
 
 ## Status
 
-The core is complete and tested. The eight commands below are implemented in an interactive command-line program, covered by 125 automated tests and benchmarked. TTL, LRU eviction and persistence are **not implemented**; they are possible future work. MiniRedis is a learning project, not a Redis replacement, and it is not compatible with Redis clients.
+The core is complete and tested. The eight commands below are implemented in an interactive command-line program, covered by automated tests and benchmarked. A **web GUI** reuses the same engine through a small HTTP server: a dashboard, a browser-based CLI console and a key browser. TTL, LRU eviction and persistence are **not implemented**; they are possible future work. MiniRedis is a learning project, not a Redis replacement, and it is not compatible with Redis clients.
 
 ## Features
 
@@ -17,6 +17,7 @@ The core is complete and tested. The eight commands below are implemented in an 
 - Layered design: CLI → Parser → CommandProcessor → StorageEngine.
 - Unit, stress and end-to-end tests with no external dependencies.
 - A separate benchmark harness and documented performance analysis.
+- Optional web GUI (React + TypeScript) and JSON HTTP API (`MiniRedisServer`) on top of the same engine. See [Web GUI](#web-gui).
 
 ## Supported commands
 
@@ -47,7 +48,9 @@ The **CLI** reads a line and passes it to the **Parser**, which returns a struct
 
 ## Technology stack
 
-- C++20 and the C++ standard library (no third-party dependencies)
+- C++20 and the C++ standard library (the CLI, tests and benchmarks have no third-party dependencies)
+- Optional HTTP server: [cpp-httplib](https://github.com/yhirose/cpp-httplib) 0.72.0 and [nlohmann/json](https://github.com/nlohmann/json) 3.12.0 (header-only, MIT, pinned by SHA-256, downloaded only with `-DMINIREDIS_BUILD_SERVER=ON`)
+- Web GUI: React 19, TypeScript 7, Vite 8 (Node.js 22.18 or newer)
 - CMake 3.20+ with CTest
 - Ninja
 - GCC: developed and tested with GCC 16.2 (MSYS2 MinGW-w64) on Windows
@@ -56,11 +59,14 @@ The **CLI** reads a line and passes it to the **Parser**, which returns a struct
 ## Repository structure
 
 ```
-include/      Public headers: cli/, parser/, processor/, storage/
-src/          Module implementations and main.cpp
-tests/        Unit tests per module, stress/, e2e/ (end-to-end scenarios)
+include/      Public headers: cli/, parser/, processor/, storage/, server/
+src/          Module implementations, main.cpp (CLI) and server_main.cpp (HTTP server)
+tests/        Unit tests per module, server/, stress/, e2e/ (end-to-end scenarios)
 benchmarks/   Benchmark harness (separate from the tests)
+cmake/        Download of the HTTP server's two header-only libraries
+web/          Web GUI (React + TypeScript + Vite)
 docs/         Detailed documentation and benchmark results
+Dockerfile    Container image for MiniRedisServer (for Render)
 ```
 
 Details: [docs/project_structure.md](docs/project_structure.md).
@@ -115,12 +121,40 @@ Exiting MiniRedis.
 ctest --test-dir build --output-on-failure
 ```
 
-There are 15 CTest entries covering 125 tests:
-- 106 unit tests across the four modules;
+There are 16 CTest entries covering 141 tests:
+- 111 unit tests across the four modules;
+- 11 service-layer tests (thread-safe engine front end and server configuration);
 - 9 stress tests;
 - 10 end-to-end scenarios that run the real executable.
 
-All pass in Debug and in a Release build with strict warnings as errors. See [docs/testing.md](docs/testing.md).
+With `-DMINIREDIS_BUILD_SERVER=ON`, a 17th entry adds 14 HTTP API tests against a real in-process server (155 tests). The web GUI has 17 more (`npm test` in `web/`). All C++ tests pass in Debug and in a Release build with strict warnings as errors. See [docs/testing.md](docs/testing.md).
+
+## Web GUI
+
+A browser front end for the same engine. `MiniRedisServer` runs the engine behind a JSON HTTP API; the React app calls it. Every value shown comes from the server, and the browser keeps no copy of the database.
+
+- **Dashboard:** total keys, stored data and process memory, plus an estimated memory figure that is labelled as an estimate.
+- **CLI Console:** a `miniredis>` prompt whose commands run on the real engine, with the CLI's exact output and errors.
+- **Key Browser:** stored entries sorted by key, with empty and long values handled.
+
+```powershell
+# Terminal 1: build and start the API server (http://127.0.0.1:8080)
+cmake -S . -B build-server -G Ninja -DMINIREDIS_BUILD_SERVER=ON
+cmake --build build-server
+.\build-server\MiniRedisServer.exe
+
+# Terminal 2: start the GUI (http://localhost:5173)
+cd web
+npm ci
+npm run dev
+```
+
+The server has **no authentication**: anyone who can reach it can read and change all data, and all clients share one database that is lost when the server stops. Run it on your own machine, or deploy it as a demo with throwaway data only.
+
+Details:
+- [docs/web_gui.md](docs/web_gui.md): the GUI;
+- [docs/api.md](docs/api.md): the HTTP API;
+- [docs/deployment.md](docs/deployment.md): deployment on Vercel and Render.
 
 ## Run the benchmarks
 
@@ -155,25 +189,25 @@ The project uses a layered design with constructor injection from a single compo
 - standard-library types throughout: `std::optional` for missing values, `std::variant` for parse results, `enum class` for command types;
 - RAII with no manual memory management;
 - errors returned as values rather than thrown;
-- single-threaded and volatile by design.
+- single-threaded and volatile by design (the HTTP server serialises all requests through one mutex in a service layer, so the engine itself stays single-threaded).
 
 Reasons and trade-offs: [docs/design_decisions.md](docs/design_decisions.md).
 
 ## Limitations
 
 MiniRedis does not have:
-- persistence (data is lost on exit);
-- networking or Redis protocol support;
-- concurrency or thread safety;
+- persistence (data is lost on exit, or when the HTTP server stops);
+- Redis protocol (RESP) support: the HTTP API is a simple JSON API, not a Redis-compatible server;
+- authentication or per-user databases: everyone who can reach the HTTP server shares one database and can run `CLEAR`;
+- thread safety in the engine itself (the HTTP server adds one global lock instead);
 - TTL or eviction;
-- authentication;
 - data types other than strings.
 
 Keys typed at the prompt cannot contain spaces. See [docs/limitations_and_future_scope.md](docs/limitations_and_future_scope.md).
 
 ## Future scope
 
-Possible next steps, none of them implemented: TTL, LRU eviction, persistence (snapshots or an append-only file), logging, configuration, thread safety, and a network front end with Redis protocol support. Details: [docs/limitations_and_future_scope.md](docs/limitations_and_future_scope.md#future-scope).
+Possible next steps, none of them implemented: TTL, LRU eviction, persistence (snapshots or an append-only file), logging, authentication and per-user databases for the web GUI, and Redis protocol (RESP) support. Details: [docs/limitations_and_future_scope.md](docs/limitations_and_future_scope.md#future-scope).
 
 ## Documentation
 
@@ -183,6 +217,9 @@ Possible next steps, none of them implemented: TTL, LRU eviction, persistence (s
 | [Architecture](docs/architecture.md) | Layers, command flow, diagrams |
 | [Modules](docs/modules.md) | API and behaviour of each module |
 | [Commands](docs/commands.md) | Command reference with exact output |
+| [Web GUI](docs/web_gui.md) | Dashboard, console and key browser; how the GUI uses the engine |
+| [HTTP API](docs/api.md) | Endpoints, JSON formats, errors, CORS, configuration |
+| [Deployment](docs/deployment.md) | Vercel (frontend), Render with Docker (backend), security notes |
 | [Build and installation](docs/build_and_installation.md) | Setup, build options, troubleshooting |
 | [Testing](docs/testing.md) | Test suite and how to run it |
 | [Performance](docs/performance.md) | Benchmark summary, with links to detailed reports |

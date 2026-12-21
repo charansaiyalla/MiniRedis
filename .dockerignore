@@ -1,0 +1,8 @@
+# Only the C++ sources are needed to build MiniRedisServer.
+.git
+build
+build-*
+out
+web
+docs
+*.md

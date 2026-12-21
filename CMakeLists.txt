@@ -59,6 +59,44 @@ add_executable(
 target_link_libraries(MiniRedis PRIVATE miniredis_core miniredis_warnings)
 
 # ---------------------------------------------------------------------------
+# Service layer (always built; no third-party dependencies)
+# ---------------------------------------------------------------------------
+# Thread-safe front end to one engine (MiniRedisService), server settings and
+# process memory queries. Used by the HTTP server; tested without a network.
+add_library(
+    miniredis_service STATIC
+    src/server/MiniRedisService.cpp
+    src/server/ProcessMemory.cpp
+    src/server/ServerConfig.cpp
+)
+
+target_link_libraries(miniredis_service PUBLIC miniredis_core PRIVATE miniredis_warnings)
+if(WIN32)
+    # GetProcessMemoryInfo
+    target_link_libraries(miniredis_service PRIVATE psapi)
+endif()
+
+# ---------------------------------------------------------------------------
+# HTTP server for the web GUI (optional; downloads two header-only libraries)
+# ---------------------------------------------------------------------------
+# OFF by default so the CLI, tests and benchmarks keep building offline with
+# no third-party code. Enable with -DMINIREDIS_BUILD_SERVER=ON.
+option(MINIREDIS_BUILD_SERVER "Build the MiniRedisServer HTTP API (downloads cpp-httplib and nlohmann/json)" OFF)
+if(MINIREDIS_BUILD_SERVER)
+    include(cmake/MiniRedisServerDependencies.cmake)
+
+    add_library(miniredis_http STATIC src/server/HttpServer.cpp)
+    target_link_libraries(
+        miniredis_http
+        PUBLIC miniredis_service
+        PRIVATE miniredis_httplib miniredis_json miniredis_warnings
+    )
+
+    add_executable(MiniRedisServer src/server_main.cpp)
+    target_link_libraries(MiniRedisServer PRIVATE miniredis_http miniredis_warnings)
+endif()
+
+# ---------------------------------------------------------------------------
 # Benchmarks
 # ---------------------------------------------------------------------------
 # Measurement harness, kept separate from production code and not part of
@@ -119,6 +157,33 @@ add_executable(
 target_link_libraries(stress_tests PRIVATE miniredis_core miniredis_warnings)
 
 add_test(NAME Stress COMMAND stress_tests)
+
+add_executable(
+    service_tests
+    tests/server/ServiceTest.cpp
+)
+
+target_link_libraries(service_tests PRIVATE miniredis_service miniredis_warnings)
+
+add_test(NAME Service COMMAND service_tests)
+list(APPEND MINIREDIS_TESTS Service)
+
+if(MINIREDIS_BUILD_SERVER)
+    # Starts the real HTTP server in-process on a free loopback port and
+    # talks to it with an HTTP client.
+    add_executable(
+        http_api_tests
+        tests/server/HttpApiTest.cpp
+    )
+
+    target_link_libraries(
+        http_api_tests
+        PRIVATE miniredis_http miniredis_httplib miniredis_json miniredis_warnings
+    )
+
+    add_test(NAME HttpApi COMMAND http_api_tests)
+    list(APPEND MINIREDIS_TESTS HttpApi)
+endif()
 
 # End-to-end scenarios: run the real MiniRedis executable with scripted input
 # and compare its stdout with an expected transcript (see RunScenario.cmake).

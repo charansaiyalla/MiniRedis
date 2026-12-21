@@ -7,6 +7,7 @@
 
 #include "storage/StorageEngine.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -454,6 +455,97 @@ void mixedOperationsMatchReferenceModel()
     }
 }
 
+using Entries = std::vector<std::pair<std::string, std::string>>;
+
+// entries() order is unspecified, so tests compare sorted copies.
+Entries sortedEntries(const StorageEngine& store)
+{
+    Entries result = store.entries();
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
+void entriesOfEmptyStore()
+{
+    const StorageEngine store;
+    CHECK(store.entries().empty());
+}
+
+void entriesListEveryPair()
+{
+    StorageEngine store;
+    store.set("username", "Charan");
+    store.set("city", "Hyderabad");
+    store.set("empty", "");
+    store.set("spaced key", "  two  spaces ");
+    store.set("city", "Delhi"); // overwrite: listed once, with the new value
+
+    const Entries expected = {
+        {"city", "Delhi"}, {"empty", ""}, {"spaced key", "  two  spaces "}, {"username", "Charan"}};
+    CHECK(sortedEntries(store) == expected);
+    CHECK(store.entries().size() == store.size());
+}
+
+void entriesAreIndependentCopies()
+{
+    StorageEngine store;
+    store.set("a", "1");
+    Entries snapshot = store.entries();
+
+    // Later changes to the store do not affect an earlier snapshot...
+    store.set("a", "changed");
+    store.set("b", "2");
+    store.remove("a");
+    CHECK(snapshot == (Entries{{"a", "1"}}));
+
+    // ...and changing the snapshot does not affect the store.
+    snapshot[0].second = "tampered";
+    CHECK(sortedEntries(store) == (Entries{{"b", "2"}}));
+}
+
+void entriesFollowDeleteAndClear()
+{
+    StorageEngine store;
+    for (int i = 0; i < 100; ++i) {
+        store.set("key" + std::to_string(i), "value" + std::to_string(i));
+    }
+    CHECK(store.entries().size() == 100);
+    store.remove("key7");
+    const Entries afterDelete = store.entries();
+    CHECK(afterDelete.size() == 99);
+    CHECK(std::none_of(afterDelete.begin(), afterDelete.end(),
+                       [](const auto& entry) { return entry.first == "key7"; }));
+    store.clear();
+    CHECK(store.entries().empty());
+}
+
+void memoryEstimateTracksData()
+{
+    StorageEngine store;
+    const auto empty = store.memoryEstimate();
+    CHECK(empty.dataBytes == 0);
+
+    store.set("ab", "xyz");
+    const auto small = store.memoryEstimate();
+    CHECK(small.dataBytes == 5);
+    // At least one node holding two std::string objects was added.
+    CHECK(small.estimatedBytes >= empty.estimatedBytes + 2 * sizeof(std::string));
+
+    // A value too long to be stored inline adds its own heap block.
+    const std::string longValue(1000, 'v');
+    store.set("ab", longValue);
+    const auto large = store.memoryEstimate();
+    CHECK(large.dataBytes == 2 + 1000);
+    CHECK(large.estimatedBytes >= small.estimatedBytes + 1000);
+
+    // Empty values count as entries but add no payload.
+    store.set("empty", "");
+    CHECK(store.memoryEstimate().dataBytes == 2 + 1000 + 5);
+
+    store.clear();
+    CHECK(store.memoryEstimate().dataBytes == 0);
+    CHECK(store.memoryEstimate().estimatedBytes < large.estimatedBytes);
+}
 } // namespace
 
 int main()
@@ -483,6 +575,11 @@ int main()
         {"rejected key leaves state unchanged", rejectedKeyLeavesStateUnchanged},
         {"returned value is an independent copy", returnedValueIsIndependentCopy},
         {"mixed operations match reference model", mixedOperationsMatchReferenceModel},
+        {"entries of an empty store", entriesOfEmptyStore},
+        {"entries list every pair", entriesListEveryPair},
+        {"entries are independent copies", entriesAreIndependentCopies},
+        {"entries follow delete and clear", entriesFollowDeleteAndClear},
+        {"memory estimate tracks stored data", memoryEstimateTracksData},
     };
 
     std::size_t failedTests = 0;

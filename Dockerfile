@@ -1,0 +1,53 @@
+# Container image for MiniRedisServer, the HTTP API used by the web GUI.
+# Used for deployment on Render (Docker web service); works with any Docker host.
+#
+#   docker build -t miniredis-server .
+#   docker run --rm -p 8080:8080 -e MINIREDIS_ALLOWED_ORIGINS=http://localhost:5173 miniredis-server
+#
+# Data lives in the container's memory only: every restart or redeploy starts
+# with an empty database.
+
+# --- Build stage --------------------------------------------------------------
+FROM ubuntu:24.04 AS build
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends g++ cmake ninja-build ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY CMakeLists.txt ./
+COPY cmake ./cmake
+COPY include ./include
+COPY src ./src
+COPY tests ./tests
+COPY benchmarks ./benchmarks
+
+# The server option downloads two pinned, hash-checked header-only libraries
+# (see cmake/MiniRedisServerDependencies.cmake).
+RUN cmake -S . -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DMINIREDIS_BUILD_SERVER=ON \
+        -DMINIREDIS_BUILD_BENCHMARKS=OFF \
+    && cmake --build build \
+    && ctest --test-dir build --output-on-failure --exclude-regex "^E2E\."
+# Unit, stress, service and HTTP API tests run during the image build, so a
+# broken build never deploys. The E2E transcript tests are run on the
+# development machine instead (they compare console transcripts and have
+# only been verified on Windows).
+
+# --- Runtime stage ------------------------------------------------------------
+FROM ubuntu:24.04
+
+RUN useradd --system --no-create-home --shell /usr/sbin/nologin miniredis
+COPY --from=build /src/build/MiniRedisServer /usr/local/bin/MiniRedisServer
+
+# Listen on all interfaces inside the container. Render sets PORT itself;
+# 8080 is the default for other hosts. Set MINIREDIS_ALLOWED_ORIGINS to the
+# URL of the deployed frontend.
+ENV MINIREDIS_HOST=0.0.0.0 \
+    PORT=8080 \
+    MINIREDIS_ALLOWED_ORIGINS=http://localhost:5173
+
+USER miniredis
+EXPOSE 8080
+CMD ["/usr/local/bin/MiniRedisServer"]

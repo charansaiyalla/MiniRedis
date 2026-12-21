@@ -1,0 +1,7 @@
+node_modules/
+dist/
+# Local environment overrides (copy .env.example to .env.local)
+.env
+.env.local
+.env.*.local
+*.log

@@ -1,0 +1,402 @@
+// Integration tests for the HTTP API. Starts the real HttpServer in-process
+// on a free loopback port and talks to it over TCP with cpp-httplib's client,
+// exactly as the browser GUI does. One server process (and one database) is
+// shared by all tests, like several browser tabs sharing one server; each
+// test starts with CLEAR.
+
+#include "server/HttpServer.hpp"
+#include "server/MiniRedisService.hpp"
+#include "server/ServerConfig.hpp"
+
+#include <cstddef>
+#include <exception>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <httplib.h>
+#include <nlohmann/json.hpp>
+
+using nlohmann::json;
+
+namespace {
+
+int g_failedChecks = 0;
+
+void reportFailure(const char* expr, const char* file, int line)
+{
+    ++g_failedChecks;
+    std::cerr << "    CHECK failed: " << expr << " (" << file << ':' << line << ")\n";
+}
+
+#define CHECK(expr)                                        \
+    do {                                                   \
+        if (!(expr)) {                                     \
+            reportFailure(#expr, __FILE__, __LINE__);      \
+        }                                                  \
+    } while (false)
+
+constexpr const char* kAllowedOrigin = "http://allowed.test";
+constexpr std::size_t kKeyListLimit = 5;
+constexpr std::size_t kMaxBody = 64 * 1024;
+
+int g_port = 0;
+
+std::unique_ptr<httplib::Client> client()
+{
+    auto c = std::make_unique<httplib::Client>("127.0.0.1", g_port);
+    c->set_connection_timeout(5);
+    c->set_read_timeout(10);
+    return c;
+}
+
+struct Reply {
+    int status = -1;
+    json body;
+    httplib::Headers headers;
+};
+
+Reply toReply(const httplib::Result& result)
+{
+    Reply reply;
+    if (result) {
+        reply.status = result->status;
+        reply.body = json::parse(result->body, nullptr, false);
+        reply.headers = result->headers;
+    }
+    return reply;
+}
+
+Reply get(const std::string& path)
+{
+    return toReply(client()->Get(path));
+}
+
+Reply postRaw(const std::string& body)
+{
+    return toReply(client()->Post("/api/command", body, "application/json"));
+}
+
+Reply command(const std::string& text)
+{
+    return postRaw(json{{"command", text}}.dump());
+}
+
+bool succeeded(const Reply& reply, const std::string& output)
+{
+    return reply.status == 200 && reply.body.value("status", "") == "success" &&
+           reply.body.value("output", "<missing>") == output;
+}
+
+bool failedWith(const Reply& reply, const std::string& error)
+{
+    return reply.status == 200 && reply.body.value("status", "") == "error" &&
+           reply.body.value("error", "<missing>") == error;
+}
+
+bool badRequest(const Reply& reply, int status = 400)
+{
+    return reply.status == status && reply.body.is_object() && reply.body.value("status", "") == "error" &&
+           !reply.body.value("error", "").empty();
+}
+
+void reset()
+{
+    CHECK(succeeded(command("CLEAR"), "OK"));
+}
+
+// --- Tests ----------------------------------------------------------------------
+
+void health()
+{
+    const Reply reply = get("/api/health");
+    CHECK(reply.status == 200);
+    CHECK(reply.body == (json{{"status", "ok"}, {"service", "MiniRedis"}}));
+}
+
+void setAndGet()
+{
+    reset();
+    CHECK(succeeded(command("SET username Charan"), "OK"));
+    CHECK(succeeded(command("GET username"), "Charan"));
+    CHECK(succeeded(command("GET missing"), "(nil)"));
+    CHECK(succeeded(command("SET username Ravi"), "OK"));
+    CHECK(succeeded(command("get username"), "Ravi"));
+}
+
+void deleteAndExists()
+{
+    reset();
+    CHECK(succeeded(command("SET city Hyderabad"), "OK"));
+    CHECK(succeeded(command("EXISTS city"), "1"));
+    CHECK(succeeded(command("DELETE city"), "1"));
+    CHECK(succeeded(command("EXISTS city"), "0"));
+    CHECK(succeeded(command("DELETE city"), "0"));
+}
+
+void sizeAndClear()
+{
+    reset();
+    CHECK(succeeded(command("SIZE"), "0"));
+    CHECK(succeeded(command("SET a 1"), "OK"));
+    CHECK(succeeded(command("SET b 2"), "OK"));
+    CHECK(succeeded(command("SIZE"), "2"));
+    CHECK(succeeded(command("CLEAR"), "OK"));
+    CHECK(succeeded(command("SIZE"), "0"));
+}
+
+void helpAndExit()
+{
+    reset();
+    const Reply help = command("HELP");
+    CHECK(help.status == 200 && help.body.value("status", "") == "success");
+    CHECK(help.body.value("output", "").rfind("Available commands (command names are case-insensitive):", 0) == 0);
+
+    CHECK(succeeded(command("SET survives 1"), "OK"));
+    const Reply exitReply = command("EXIT");
+    CHECK(exitReply.status == 200);
+    CHECK(exitReply.body == (json{{"status", "exit"}, {"output", "Exiting MiniRedis."}}));
+    // The shared server keeps running, with its data.
+    CHECK(get("/api/health").status == 200);
+    CHECK(succeeded(command("GET survives"), "1"));
+}
+
+void invalidCommands()
+{
+    reset();
+    CHECK(failedWith(command("FOO bar"), "Unknown command 'FOO'. Type HELP for a list of commands."));
+    CHECK(failedWith(command("GET"), "Wrong number of arguments for GET: expected 1, got 0. Usage: GET key"));
+    CHECK(failedWith(command("SET"), "SET requires a key and a value. Usage: SET key value"));
+    CHECK(failedWith(command("SIZE now"), "Wrong number of arguments for SIZE: expected 0, got 1. Usage: SIZE"));
+    CHECK(failedWith(command(""), "Empty command. Type HELP for a list of commands."));
+    CHECK(succeeded(command("SIZE"), "0"));
+}
+
+void malformedRequests()
+{
+    CHECK(badRequest(postRaw("{not json")));
+    CHECK(badRequest(postRaw("")));
+    CHECK(badRequest(postRaw("[\"SET a b\"]")));
+    CHECK(badRequest(postRaw("{\"cmd\":\"SIZE\"}")));
+    CHECK(badRequest(postRaw("{\"command\":42}")));
+    CHECK(badRequest(postRaw("{\"command\":null}")));
+    CHECK(badRequest(command("SET a 1\nSET b 2")));
+    CHECK(badRequest(command("GET a\r")));
+    // Oversized body.
+    CHECK(badRequest(command("SET big " + std::string(kMaxBody + 10, 'x')), 413));
+    // Unknown route and wrong method.
+    const Reply notFound = get("/api/nope");
+    CHECK(notFound.status == 404 && notFound.body.value("status", "") == "error");
+    const auto wrongMethod = client()->Get("/api/command");
+    CHECK(wrongMethod && wrongMethod->status == 405);
+    CHECK(wrongMethod && wrongMethod->get_header_value("Allow") == "POST, OPTIONS");
+    CHECK(wrongMethod && json::parse(wrongMethod->body, nullptr, false).value("status", "") == "error");
+    const auto postToKeys = client()->Post("/api/keys", "{}", "application/json");
+    CHECK(postToKeys && postToKeys->status == 405 && postToKeys->get_header_value("Allow") == "GET, OPTIONS");
+    // Nothing above changed the data.
+    reset();
+    CHECK(succeeded(command("SIZE"), "0"));
+}
+
+void emptyKeysAndValues()
+{
+    reset();
+    // A key can never be empty: the parser treats it as a missing argument.
+    CHECK(failedWith(command("GET "), "Wrong number of arguments for GET: expected 1, got 0. Usage: GET key"));
+    CHECK(failedWith(command("SET "), "SET requires a key and a value. Usage: SET key value"));
+    // An empty value is stored and listed as "".
+    CHECK(succeeded(command("SET empty "), "OK"));
+    CHECK(succeeded(command("GET empty"), ""));
+    CHECK(succeeded(command("EXISTS empty"), "1"));
+    const Reply keys = get("/api/keys");
+    CHECK(keys.body["entries"] == (json::array({json{{"key", "empty"}, {"value", ""}}})));
+}
+
+void longAndUnicodeValues()
+{
+    reset();
+    const std::string longValue(32 * 1024, 'v');
+    CHECK(succeeded(command("SET long " + longValue), "OK"));
+    CHECK(succeeded(command("GET long"), longValue));
+    const std::string unicode = "Hyderabad \xE2\x80\x94 caf\xC3\xA9 \xE2\x9C\x93";
+    CHECK(succeeded(command("SET city " + unicode), "OK"));
+    CHECK(succeeded(command("GET city"), unicode));
+    CHECK(succeeded(command("SET spaced   two  spaces "), "OK"));
+    CHECK(succeeded(command("GET spaced"), "  two  spaces "));
+}
+
+void keyEnumeration()
+{
+    reset();
+    CHECK(get("/api/keys").body ==
+          (json{{"total", 0}, {"returned", 0}, {"limit", kKeyListLimit}, {"truncated", false},
+                {"entries", json::array()}}));
+    (void)command("SET username Charan");
+    (void)command("SET city Hyderabad");
+    (void)command("SET role Developer");
+    const Reply keys = get("/api/keys");
+    CHECK(keys.status == 200);
+    CHECK(keys.body["total"] == 3 && keys.body["returned"] == 3 && keys.body["truncated"] == false);
+    CHECK(keys.body["entries"] == (json::array({json{{"key", "city"}, {"value", "Hyderabad"}},
+                                                json{{"key", "role"}, {"value", "Developer"}},
+                                                json{{"key", "username"}, {"value", "Charan"}}})));
+    // More keys than the listing limit.
+    for (int i = 0; i < 10; ++i) {
+        (void)command("SET k" + std::to_string(i) + " v");
+    }
+    const Reply many = get("/api/keys");
+    CHECK(many.body["total"] == 13 && many.body["returned"] == kKeyListLimit && many.body["truncated"] == true);
+    CHECK(many.body["entries"][0]["key"] == "city");
+}
+
+void statistics()
+{
+    reset();
+    const Reply empty = get("/api/stats");
+    CHECK(empty.status == 200);
+    CHECK(empty.body["keys"] == 0 && empty.body["dataBytes"] == 0);
+    CHECK(empty.body.contains("estimatedMemoryBytes") && empty.body.contains("processMemoryBytes"));
+
+    (void)command("SET ab xyz");
+    const Reply one = get("/api/stats");
+    CHECK(one.body["keys"] == 1 && one.body["dataBytes"] == 5);
+    CHECK(one.body["estimatedMemoryBytes"].get<std::size_t>() > empty.body["estimatedMemoryBytes"].get<std::size_t>());
+#if defined(_WIN32) || defined(__linux__)
+    CHECK(one.body["processMemoryBytes"].is_number_unsigned());
+#endif
+    (void)command("DELETE ab");
+    CHECK(get("/api/stats").body["keys"] == 0);
+}
+
+void sharedStateAcrossClients()
+{
+    // Separate clients (connections) see one database, as do browser tabs
+    // and a reloaded page while the server keeps running.
+    reset();
+    auto tabA = client();
+    auto tabB = client();
+    CHECK(tabA->Post("/api/command", R"({"command":"SET shared from-a"})", "application/json"));
+    const auto fromB = tabB->Post("/api/command", R"({"command":"GET shared"})", "application/json");
+    CHECK(fromB && json::parse(fromB->body)["output"] == "from-a");
+    auto reloaded = client();
+    const auto keys = reloaded->Get("/api/keys");
+    CHECK(keys && json::parse(keys->body)["total"] == 1);
+}
+
+void concurrentRequests()
+{
+    reset();
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 50;
+    std::vector<std::thread> threads;
+    std::vector<int> failures(kThreads, 0);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([t, &failures] {
+            auto c = client(); // one keep-alive connection per thread
+            for (int i = 0; i < kPerThread; ++i) {
+                const std::string body =
+                    json{{"command", "SET t" + std::to_string(t) + "_" + std::to_string(i) + " " + std::to_string(i)}}.dump();
+                const auto result = c->Post("/api/command", body, "application/json");
+                if (!result || result->status != 200 || json::parse(result->body)["output"] != "OK") {
+                    ++failures[static_cast<std::size_t>(t)];
+                }
+                if (!c->Get("/api/stats")) {
+                    ++failures[static_cast<std::size_t>(t)];
+                }
+            }
+        });
+    }
+    for (std::thread& thread : threads) {
+        thread.join();
+    }
+    for (const int f : failures) {
+        CHECK(f == 0);
+    }
+    CHECK(succeeded(command("SIZE"), std::to_string(kThreads * kPerThread)));
+    CHECK(succeeded(command("GET t7_49"), "49"));
+}
+
+void corsHeaders()
+{
+    auto c = client();
+    const auto allowed = c->Get("/api/health", httplib::Headers{{"Origin", kAllowedOrigin}});
+    CHECK(allowed && allowed->get_header_value("Access-Control-Allow-Origin") == kAllowedOrigin);
+
+    const auto other = c->Get("/api/health", httplib::Headers{{"Origin", "http://evil.test"}});
+    CHECK(other && other->status == 200 && !other->has_header("Access-Control-Allow-Origin"));
+
+    const auto preflight = c->Options("/api/command", httplib::Headers{{"Origin", kAllowedOrigin},
+                                                                       {"Access-Control-Request-Method", "POST"}});
+    CHECK(preflight && preflight->status == 204);
+    CHECK(preflight && preflight->get_header_value("Access-Control-Allow-Methods").find("POST") != std::string::npos);
+    CHECK(preflight && preflight->get_header_value("Access-Control-Allow-Headers") == "Content-Type");
+
+    const auto deniedPreflight = c->Options("/api/command", httplib::Headers{{"Origin", "http://evil.test"}});
+    CHECK(deniedPreflight && deniedPreflight->status == 403);
+}
+
+} // namespace
+
+int main()
+{
+    miniredis::server::ServerConfig config;
+    config.host = "127.0.0.1";
+    config.port = 0; // any free port
+    config.allowedOrigins = {kAllowedOrigin};
+    config.keyListLimit = kKeyListLimit;
+    config.maxRequestBodyBytes = kMaxBody;
+
+    miniredis::server::MiniRedisService service;
+    miniredis::server::HttpServer server(service, config);
+    g_port = server.bind();
+    if (g_port <= 0) {
+        std::cerr << "could not bind a loopback port\n";
+        return 1;
+    }
+    std::thread serverThread([&server] { server.listen(); });
+    server.waitUntilReady();
+
+    const std::vector<std::pair<const char*, std::function<void()>>> tests = {
+        {"health endpoint", health},
+        {"SET and GET", setAndGet},
+        {"DELETE and EXISTS", deleteAndExists},
+        {"SIZE and CLEAR", sizeAndClear},
+        {"HELP and EXIT", helpAndExit},
+        {"invalid commands return the engine's errors", invalidCommands},
+        {"malformed requests are rejected", malformedRequests},
+        {"empty keys and empty values", emptyKeysAndValues},
+        {"long and Unicode values", longAndUnicodeValues},
+        {"key enumeration", keyEnumeration},
+        {"statistics endpoint", statistics},
+        {"shared state across clients", sharedStateAcrossClients},
+        {"concurrent requests", concurrentRequests},
+        {"CORS headers and preflight", corsHeaders},
+    };
+
+    std::size_t failedTests = 0;
+    for (const auto& [name, test] : tests) {
+        const int failuresBefore = g_failedChecks;
+        try {
+            test();
+        } catch (const std::exception& e) {
+            reportFailure(e.what(), "unexpected exception", 0);
+        } catch (...) {
+            reportFailure("unknown exception", "unexpected exception", 0);
+        }
+        const bool passed = g_failedChecks == failuresBefore;
+        if (!passed) {
+            ++failedTests;
+        }
+        std::cout << (passed ? "[PASS] " : "[FAIL] ") << name << '\n';
+    }
+
+    server.stop();
+    serverThread.join();
+
+    std::cout << '\n' << (tests.size() - failedTests) << '/' << tests.size() << " tests passed\n";
+    return failedTests == 0 ? 0 : 1;
+}

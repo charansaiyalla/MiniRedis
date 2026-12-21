@@ -58,4 +58,41 @@ void StorageEngine::clear()
     data_.clear();
 }
 
+std::vector<std::pair<std::string, std::string>> StorageEngine::entries() const
+{
+    // Copies, never references: a reference into the map would dangle after a
+    // later set/remove/clear or a rehash.
+    std::vector<std::pair<std::string, std::string>> result;
+    result.reserve(data_.size());
+    for (const auto& [key, value] : data_) {
+        result.emplace_back(key, value);
+    }
+    return result;
+}
+
+StorageEngine::MemoryEstimate StorageEngine::memoryEstimate() const
+{
+    // Model of a node-based std::unordered_map (libstdc++ layout): each entry
+    // is one heap node holding a next pointer, the key/value pair and a
+    // cached hash code. Other standard libraries differ slightly.
+    constexpr std::size_t kNodeBytes =
+        sizeof(void*) + sizeof(std::pair<const std::string, std::string>) + sizeof(std::size_t);
+    // A default-constructed string's capacity is its inline (small-string)
+    // capacity; longer strings own a separate heap block of capacity + 1.
+    const std::size_t inlineCapacity = std::string().capacity();
+    const auto heapBytes = [inlineCapacity](const std::string& text) -> std::size_t {
+        return text.capacity() > inlineCapacity ? text.capacity() + 1 : 0;
+    };
+
+    MemoryEstimate estimate;
+    for (const auto& [key, value] : data_) {
+        estimate.dataBytes += key.size() + value.size();
+        estimate.estimatedBytes += kNodeBytes + heapBytes(key) + heapBytes(value);
+    }
+    // The bucket array: one pointer per bucket. It exists (and is kept after
+    // clear()) even when the map is empty.
+    estimate.estimatedBytes += data_.bucket_count() * sizeof(void*);
+    return estimate;
+}
+
 } // namespace miniredis::storage

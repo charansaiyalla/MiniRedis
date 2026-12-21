@@ -19,11 +19,13 @@ These limitations apply to the code as it is now.
 - **Eight commands only.** There is no listing or iteration over keys, no pattern matching, and no multi-key, atomic or transaction commands.
 
 ### Architecture and access
-- **No networking.** MiniRedis reads standard input and writes standard output. It does not listen on a port, does not speak the Redis protocol (RESP), and cannot be used with Redis clients or `redis-cli`.
-- **One client, one process.** There are no concurrent clients, replication, clustering or sharding.
-- **Not thread-safe.** `StorageEngine`, `CommandProcessor` and `CLI` must be used from one thread at a time.
-- **No authentication or authorisation.** Whoever runs the process has full access to its data.
-- **No configuration.** There are no command-line options, configuration file or environment variables.
+- **No Redis protocol.** The native CLI reads standard input. The optional `MiniRedisServer` speaks a small JSON-over-HTTP API ([api.md](api.md)) for the web GUI. Neither speaks RESP, so Redis clients and `redis-cli` cannot be used.
+- **One process, one database.** The CLI and the HTTP server are separate programs with separate databases. All HTTP clients share the server's single database. There is no replication, clustering or sharding.
+- **The engine is not thread-safe.** `StorageEngine`, `CommandProcessor` and `CLI` must be used from one thread at a time. The HTTP server meets this by sending every request through `MiniRedisService`, which holds one mutex per command. That is simple and correct, but requests never run in parallel.
+- **No authentication or authorisation.** Whoever runs the CLI has full access to its data. Anyone who can reach the HTTP server can read everything and run `CLEAR`, so a public deployment exposes a shared, unauthenticated database ([deployment.md](deployment.md#security-of-a-public-deployment)). CORS limits which *websites* may call the API from a browser. It is not access control.
+- **Little configuration.** The CLI has no options. The HTTP server reads three environment variables (`MINIREDIS_HOST`, `PORT`, `MINIREDIS_ALLOWED_ORIGINS`). There is no configuration file.
+- **Key listing is capped.** `GET /api/keys` and the Key Browser return at most 1000 entries, the first in key order. There is no paging or search.
+- **Memory figure is an estimate.** The GUI's "Memory Used" is a model of the hash table's heap use, labelled as an estimate. Only the process memory figure is measured, and it covers the whole server process.
 - **No logging** beyond the replies written to standard output.
 
 ### Verification
@@ -43,9 +45,10 @@ These are **possible future improvements, not implemented features.** They are l
 | Persistence: append-only file | Log each write command and replay the log at startup | Needs fsync policy decisions and log compaction |
 | Logging | Optional diagnostic logging to a file or stderr | Must not change stdout, which the E2E tests compare |
 | Configuration | Command-line options or a config file (limits, file paths) | Would use the composition root in `main.cpp` |
-| Thread safety | Synchronised access to `StorageEngine` | Needed before any multi-client server |
-| Networking | A TCP server front end that reuses Parser, CommandProcessor and StorageEngine | The layered design keeps those independent of the CLI |
-| Redis protocol | RESP parsing and encoding for compatibility with Redis clients | A separate parser for the network front end |
+| Finer-grained concurrency | Readers–writer locking or a concurrent map instead of the HTTP server's single mutex | Only worth it with measured contention |
+| Authentication and per-user databases | API keys or logins, and one database per user or session for the web GUI | Needed before any public deployment holds real data |
+| Key listing | Paging, prefix search and a server-side count per page in `GET /api/keys` | The current listing stops at 1000 entries |
+| Redis protocol | RESP parsing and encoding over TCP for compatibility with Redis clients | A separate front end next to the HTTP API, reusing the same service layer |
 | More commands and types | e.g. key listing, counters, lists | Each needs parser, processor and storage changes, plus tests |
 | Benchmarking | CI runs, Linux measurements, comparison with Redis, ASan/LSan builds on Linux | Would improve confidence in performance and memory safety |
 | API refinements | Make the `CLI` constructor take `const Parser&`, consistent with how it stores the parser | A small public API change, deliberately not made in the documentation phase |
