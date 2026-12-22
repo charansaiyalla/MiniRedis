@@ -1,6 +1,10 @@
 # Build directory
 build/
 
+# Persistence files from running MiniRedis with MINIREDIS_PERSISTENCE=on
+# in the repository root (the default data directory)
+/data/
+
 # CMake
 CMakeFiles/
 CMakeCache.txt

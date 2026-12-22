@@ -157,17 +157,19 @@ ParseResult parseSet(const CommandInfo& info, Scanner& scanner)
     return Command{info.type, std::move(arguments)};
 }
 
-// Every command except SET: the arguments are the whitespace-separated
-// tokens after the name, so they are never empty and never contain
-// whitespace. Their number is checked against the command's ArgumentRule.
-ParseResult parseTokens(const CommandInfo& info, Scanner& scanner)
+std::string unknownCommandMessage(std::string_view name)
 {
-    std::vector<std::string> arguments;
-    for (std::string_view token = scanner.nextToken(); !token.empty();
-         token = scanner.nextToken()) {
-        arguments.emplace_back(token);
-    }
+    std::string message = "Unknown command '";
+    message += name;
+    message += "'. Type HELP for a list of commands.";
+    return message;
+}
 
+constexpr std::string_view kEmptyCommandMessage = "Empty command. Type HELP for a list of commands.";
+
+// Checks an argument count against the command's ArgumentRule.
+ParseResult checkedCommand(const CommandInfo& info, std::vector<std::string> arguments)
+{
     const std::string expected = describeArgumentMismatch(info.rule, arguments.size());
     if (!expected.empty()) {
         std::string problem = "Wrong number of arguments for ";
@@ -182,6 +184,19 @@ ParseResult parseTokens(const CommandInfo& info, Scanner& scanner)
     return Command{info.type, std::move(arguments)};
 }
 
+// Every command except SET: the arguments are the whitespace-separated
+// tokens after the name, so they are never empty and never contain
+// whitespace. Their number is checked against the command's ArgumentRule.
+ParseResult parseTokens(const CommandInfo& info, Scanner& scanner)
+{
+    std::vector<std::string> arguments;
+    for (std::string_view token = scanner.nextToken(); !token.empty();
+         token = scanner.nextToken()) {
+        arguments.emplace_back(token);
+    }
+    return checkedCommand(info, std::move(arguments));
+}
+
 } // namespace
 
 ParseResult Parser::parse(const std::string& input) const
@@ -190,21 +205,42 @@ ParseResult Parser::parse(const std::string& input) const
 
     const std::string_view name = scanner.nextToken();
     if (name.empty()) {
-        return ParseError{"Empty command. Type HELP for a list of commands."};
+        return ParseError{std::string(kEmptyCommandMessage)};
     }
 
     const CommandInfo* info = findCommand(name);
     if (info == nullptr) {
-        std::string message = "Unknown command '";
-        message += name;
-        message += "'. Type HELP for a list of commands.";
-        return ParseError{std::move(message)};
+        return ParseError{unknownCommandMessage(name)};
     }
 
     if (info->rule == ArgumentRule::KeyAndValue) {
         return parseSet(*info, scanner);
     }
     return parseTokens(*info, scanner);
+}
+
+ParseResult Parser::parseArguments(std::vector<std::string> arguments) const
+{
+    if (arguments.empty()) {
+        return ParseError{std::string(kEmptyCommandMessage)};
+    }
+    const CommandInfo* info = findCommand(arguments.front());
+    if (info == nullptr) {
+        // The name may hold any bytes; show at most 64 of them, so a huge or
+        // binary "name" cannot make a huge error message.
+        std::string shown = arguments.front().substr(0, 64);
+        for (char& c : shown) {
+            if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) {
+                c = '?';
+            }
+        }
+        return ParseError{unknownCommandMessage(shown)};
+    }
+    arguments.erase(arguments.begin());
+    if (info->rule == ArgumentRule::KeyAndValue && arguments.size() == 4 && isExKeyword(arguments[2])) {
+        arguments[2] = "EX";
+    }
+    return checkedCommand(*info, std::move(arguments));
 }
 
 } // namespace miniredis::parser

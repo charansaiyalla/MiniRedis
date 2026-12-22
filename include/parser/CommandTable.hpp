@@ -28,6 +28,9 @@ struct CommandInfo {
     ArgumentRule rule;
     std::string_view usage;   // e.g. "MGET key [key ...]"
     std::string_view summary; // one-line description for HELP
+    // True if the command can change stored data (persistence makes these
+    // durable; read-only access refuses them).
+    bool writes = false;
 };
 
 // Every supported command, in the order HELP and COMMANDS list them.

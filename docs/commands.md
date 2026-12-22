@@ -19,7 +19,7 @@ The names follow Redis, but replies are MiniRedis's own plain-text format, not t
 The same commands, with the same output, are available in three places:
 - the CLI (`MiniRedis`), described here;
 - the HTTP API ([api.md](api.md));
-- the TCP server (`MiniRedisTcpServer`, `MiniRedisServer`), where each reply is wrapped in an `OK`/`ERR`/`BYE` frame ([networking.md](networking.md#2-the-line-protocol)).
+- the TCP server (`MiniRedisTcpServer`, `MiniRedisServer`), where each reply is wrapped in an `OK`/`ERR`/`BYE` frame ([networking.md](networking.md#2-the-line-protocol)), or sent as a typed RESP reply on the RESP port ([protocol.md](protocol.md#3-replies-of-each-command)).
 
 ## General rules
 
@@ -308,7 +308,7 @@ How keys with a TTL behave, for all commands:
 | Writes that **keep** a TTL | `INCR`, `DECR` |
 | Versions | `SET ... EX` creates a new version like any SET. `EXPIRE`, `PERSIST` and expiry itself do not change versions. |
 | Counters | `INFO` shows `expiring_keys` (keys with a TTL now) and `expired_keys` (keys removed because their TTL ran out since the program started). |
-| Persistence | None: data, including TTLs, is lost when the program ends. |
+| Persistence | Off by default: data, including TTLs, is lost when the program ends. With `MINIREDIS_PERSISTENCE=on`, values, versions and TTLs (as absolute expiry times) are kept across restarts ([persistence.md](persistence.md)). |
 
 ## Memory limit and eviction
 
@@ -541,7 +541,7 @@ Session closed.
 
 **Syntax:** `EXIT`
 
-Prints `Exiting MiniRedis.` and ends the program with exit code 0. Any further input is not read. All stored data is discarded, because there is no persistence.
+Prints `Exiting MiniRedis.` and ends the program with exit code 0. Any further input is not read. Without persistence, all stored data is discarded. With `MINIREDIS_PERSISTENCE=on`, a final snapshot is written first and the data is there at the next start.
 
 Through the HTTP API and over TCP, `EXIT` behaves like `QUIT`: it ends only the caller's session (over TCP: `BYE`, then that connection closes), and the shared server keeps running with its data.
 
@@ -550,6 +550,35 @@ Through the HTTP API and over TCP, `EXIT` behaves like `QUIT`: it ends only the 
 ```
 miniredis> EXIT
 Exiting MiniRedis.
+```
+
+---
+
+## Security commands (servers only)
+
+With `MINIREDIS_AUTH=on`, `MiniRedisTcpServer` and `MiniRedisServer` require a login on every TCP and RESP connection. These commands are handled by the servers, not by the engine, so the local CLI (`MiniRedis`) does not have them. Details: [security.md](security.md#5-tcp-and-resp-auth-and-the-user-commands).
+
+| Command | Who | Result |
+|---|---|---|
+| `AUTH user password` (or `AUTH password` for the user `default`) | anyone | `OK`, or `WRONGPASS invalid username-password pair` |
+| `WHOAMI` | logged in | the user name |
+| `LOGOUT` | anyone | `OK`; the connection is logged out |
+| `PASSWD newpassword` | logged in | changes your own password |
+| `PASSWD user newpassword` | admin | changes another user's password |
+| `USERS` | admin | one `name role` line per user |
+| `USERADD user role password` | admin | adds a user; roles: `readonly`, `readwrite`, `admin` |
+| `USERDEL user` | admin | removes a user (not the last admin) |
+| `USERROLE user role` | admin | changes a role (the last admin stays admin) |
+
+Without a login, every command except `AUTH`, `LOGOUT`, `QUIT` and `EXIT` answers `NOAUTH Authentication required.`. A command the role does not allow answers `NOPERM ...`. `readonly` users may run the read commands, `readwrite` users may also write, and `CLEAR`/`FLUSHDB` need `admin`. With authentication off, the security commands answer `authentication is not enabled on this server`.
+
+```
+127.0.0.1:6381> GET greeting
+Error: NOAUTH Authentication required.
+127.0.0.1:6381> AUTH reader reader-password
+OK
+127.0.0.1:6381> SET greeting hello
+Error: NOPERM user 'reader' has no permission to run 'set'
 ```
 
 ---

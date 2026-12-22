@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { formatBytes, formatCount, formatPercent } from './format.ts';
+import { formatBytes, formatCount, formatDuration, formatMicros, formatPercent, formatRate, formatTtl } from './format.ts';
 
 describe('formatBytes', () => {
   it('formats bytes with binary units', () => {
@@ -40,5 +40,29 @@ describe('formatPercent', () => {
     assert.equal(formatPercent(5, 0), '—');
     assert.equal(formatPercent(-1, 10), '—');
     assert.equal(formatPercent(Number.NaN, 10), '—');
+  });
+});
+
+describe('durations and rates', () => {
+  it('formats microseconds with a fitting unit', () => {
+    assert.equal(formatMicros(undefined), '—');
+    assert.equal(formatMicros(12.4), '12.4 µs');
+    assert.equal(formatMicros(1530), '1.53 ms');
+    assert.equal(formatMicros(2_500_000), '2.50 s');
+  });
+
+  it('formats rates', () => {
+    assert.equal(formatRate(undefined), '—');
+    assert.equal(formatRate(0.25), '0.25/s');
+    assert.equal(formatRate(12.34), '12.3/s');
+    assert.equal(formatRate(1234.5, ' KiB'), '1,235 KiB/s');
+  });
+
+  it('formats uptime and TTLs', () => {
+    assert.equal(formatDuration(59), '59s');
+    assert.equal(formatDuration(61), '1m 1s');
+    assert.equal(formatDuration(93784), '1d 2h 3m');
+    assert.equal(formatTtl(null), 'none');
+    assert.equal(formatTtl(1500), '2s');
   });
 });

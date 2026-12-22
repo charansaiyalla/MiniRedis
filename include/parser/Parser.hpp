@@ -65,6 +65,16 @@ using ParseResult = std::variant<Command, ParseError>;
 class Parser {
 public:
     [[nodiscard]] ParseResult parse(const std::string& input) const;
+
+    // Builds a Command from a command that is already split into arguments,
+    // name first (as a RESP request carries it). Every argument is taken
+    // verbatim, so keys and values may contain spaces, line breaks or any
+    // other bytes, and values may be empty: there is nothing to split.
+    // The name is matched case-insensitively and the argument count is
+    // checked against the same rules as parse(), with the same messages.
+    // For SET with four arguments, an "EX" in any case is normalised to "EX";
+    // any other third argument is left for the CommandProcessor to reject.
+    [[nodiscard]] ParseResult parseArguments(std::vector<std::string> arguments) const;
 };
 
 } // namespace miniredis::parser

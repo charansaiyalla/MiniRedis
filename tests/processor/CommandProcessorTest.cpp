@@ -883,11 +883,65 @@ void mgetRefreshesRecencyInOrder()
     CHECK(isSuccess(run(processor, CommandType::EXISTS, {"b"}), "0"));
     CHECK(isSuccess(run(processor, CommandType::GET, {"a"}), "1"));
 }
+
+// --- Typed replies (executeReply), used by RESP ---------------------------------
+
+void executeReplyReturnsTypedReplies()
+{
+    using miniredis::processor::Reply;
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    const auto reply = [&](CommandType type, std::vector<std::string> arguments) {
+        return processor.executeReply(Command{type, std::move(arguments)});
+    };
+    CHECK(reply(CommandType::SET, {"k", "v"}).reply == Reply::simple("OK"));
+    CHECK(reply(CommandType::GET, {"k"}).reply == Reply::bulk("v"));
+    CHECK(reply(CommandType::GET, {"missing"}).reply == Reply::null());
+    CHECK(reply(CommandType::EXISTS, {"k"}).reply == Reply::number(1));
+    CHECK(reply(CommandType::INCR, {"n"}).reply == Reply::number(1));
+    CHECK(reply(CommandType::DECR, {"n"}).reply == Reply::number(0));
+    CHECK(reply(CommandType::SIZE, {}).reply == Reply::number(2));
+    CHECK(reply(CommandType::TTL, {"k"}).reply == Reply::number(-1));
+    CHECK(reply(CommandType::EXPIRE, {"k", "10"}).reply == Reply::number(1));
+    CHECK(reply(CommandType::PERSIST, {"k"}).reply == Reply::number(1));
+    CHECK(reply(CommandType::MGET, {"k", "missing"}).reply == Reply::array({Reply::bulk("v"), Reply::null()}));
+    CHECK(reply(CommandType::DELETE, {"k"}).reply == Reply::number(1));
+    CHECK(reply(CommandType::PING, {}).reply == Reply::simple("PONG"));
+    const auto info = reply(CommandType::INFO, {});
+    CHECK(info.reply.type == Reply::Type::BulkString && contains(info.reply.text, "keys:1"));
+    const auto fresh = reply(CommandType::INCR, {"fresh"});
+    CHECK(fresh.reply == Reply::number(1));
+    (void)reply(CommandType::SET, {"word", "abc"});
+    const auto notInteger = reply(CommandType::INCR, {"word"});
+    CHECK(notInteger.status == CommandStatus::ERROR && notInteger.reply.type == Reply::Type::Error);
+    const auto exit = reply(CommandType::EXIT, {});
+    CHECK(exit.status == CommandStatus::EXIT);
+}
+
+void executeMatchesRenderedReply()
+{
+    // The CLI text is exactly renderReply(executeReply(...)).
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    (void)processor.execute(Command{CommandType::MSET, {"a", "1", "b", ""}});
+    for (const Command& command : std::vector<Command>{{CommandType::MGET, {"a", "b", "c"}},
+                                                       {CommandType::GET, {"b"}},
+                                                       {CommandType::INFO, {}},
+                                                       {CommandType::COMMANDS, {}},
+                                                       {CommandType::TTL, {"a"}}}) {
+        const CommandResult text = processor.execute(command);
+        const auto typed = processor.executeReply(command);
+        CHECK(text.message == miniredis::processor::renderReply(typed.reply) || command.type == CommandType::INFO);
+        CHECK(text.status == typed.status);
+    }
+}
 } // namespace
 
 int main()
 {
     const std::vector<std::pair<const char*, std::function<void()>>> tests = {
+        {"executeReply returns typed replies", executeReplyReturnsTypedReplies},
+        {"execute matches the rendered reply", executeMatchesRenderedReply},
         {"SET inserts a new key", setInsertsNewKey},
         {"SET updates an existing key", setUpdatesExistingKey},
         {"GET retrieves an existing value", getRetrievesExistingValue},

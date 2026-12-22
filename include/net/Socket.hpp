@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -26,6 +27,12 @@ using NativeSocket = int;
 class NetworkError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
+};
+
+// An operation did not complete within its time limit.
+class NetworkTimeout : public NetworkError {
+public:
+    using NetworkError::NetworkError;
 };
 
 // Keeps the platform socket library initialised for its lifetime: Winsock's
@@ -75,6 +82,11 @@ public:
     [[nodiscard]] static Socket listenOn(const std::string& host, std::uint16_t port, int backlog = 128);
     // A blocking connection to host:port. Throws NetworkError on failure.
     [[nodiscard]] static Socket connectTo(const std::string& host, std::uint16_t port);
+    // A connection to host:port made within timeout (for all of host's
+    // addresses together). The socket is returned NON-BLOCKING. Throws
+    // NetworkTimeout if the time runs out, NetworkError on other failures.
+    [[nodiscard]] static Socket connectTo(const std::string& host, std::uint16_t port,
+                                          std::chrono::milliseconds timeout);
 
     // Accepts one pending connection, or returns std::nullopt. If status is
     // given it says why: WouldBlock (nothing pending on a non-blocking
@@ -82,6 +94,10 @@ public:
     // may be pending) or Error (e.g. out of file descriptors: retrying at
     // once would fail again).
     [[nodiscard]] std::optional<Socket> accept(IoStatus* status = nullptr);
+
+    // The numeric address of the connected peer ("127.0.0.1", "::1"), or ""
+    // if it cannot be found.
+    [[nodiscard]] std::string peerAddress() const;
 
     void setNonBlocking(bool enabled);
     void setNoDelay(bool enabled); // TCP_NODELAY: send small replies at once

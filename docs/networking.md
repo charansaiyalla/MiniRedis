@@ -1,8 +1,11 @@
 # Thread pool and TCP networking
 
-MiniRedis can serve its database over TCP. Clients connect to a port and send commands with a simple line protocol: one command per line, one length-prefixed response per command. Several clients can be connected at once, and their commands run on a fixed pool of worker threads.
+MiniRedis can serve its database over TCP, with two protocols on two ports:
 
-The protocol is **not** Redis' RESP, so `redis-cli` and Redis client libraries cannot talk to MiniRedis. It has no authentication and no encryption (TLS). Keep the TCP port on the loopback interface (the default) or on a trusted network.
+- the **line protocol** (port 6380, described here): one command per line, one length-prefixed response per command;
+- **RESP** (port 6381), a binary-safe RESP2 subset with typed replies and pipelining, plus a C++ client library. See [protocol.md](protocol.md).
+
+Several clients can be connected at once, and their commands run on a fixed pool of worker threads. Both protocols use the same `TcpServer` code and serve the same database. Neither has encryption (TLS). Keep the TCP ports on the loopback interface (the default) or on a trusted network.
 
 This document covers:
 1. [Programs](#1-programs)
@@ -20,16 +23,16 @@ This document covers:
 
 | Program | Built | What it does |
 |---|---|---|
-| `MiniRedisTcpServer` | always (no third-party code) | One database, served over TCP only |
-| `MiniRedisServer` | with `-DMINIREDIS_BUILD_SERVER=ON` | One database, served over HTTP (web GUI) **and** TCP |
-| `MiniRedisClient [host] [port]` | always | Interactive client for the TCP protocol; defaults `127.0.0.1 6380` |
+| `MiniRedisTcpServer` | always (no third-party code) | One database, served over TCP only: line protocol and RESP |
+| `MiniRedisServer` | with `-DMINIREDIS_BUILD_SERVER=ON` | One database, served over HTTP (web GUI), the line protocol **and** RESP |
+| `MiniRedisClient [--line] [host] [port]` | always | Interactive client. RESP by default (`127.0.0.1 6381`); `--line` uses the line protocol (`127.0.0.1 6380`) |
 | `MiniRedis` | always | The native CLI, unchanged: its own, separate in-memory database, no network |
 
 ```powershell
 # Terminal 1
 .\build\MiniRedisTcpServer.exe
 # Terminal 2
-.\build\MiniRedisClient.exe
+.\build\MiniRedisClient.exe --line
 ```
 
 ```
@@ -47,10 +50,10 @@ Session closed.
 The client prints `Error: ` before an `ERR` payload, the same as the CLI. It ends after a `BYE` response (QUIT, EXIT, idle timeout or server shutdown). When standard input is not a terminal it prints no banner or prompt, so it can be scripted:
 
 ```powershell
-"SET a 1`nINCR a`nGET a" | .\build\MiniRedisClient.exe
+"SET a 1`nINCR a`nGET a" | .\build\MiniRedisClient.exe --line
 ```
 
-`MiniRedisTcpServer` stops cleanly on Ctrl+C (SIGINT) or SIGTERM, following the shutdown sequence in [§7](#7-shutdown). `MiniRedisServer` installs no signal handler: Ctrl+C or SIGTERM ends the process at once, so its TCP clients get no `BYE` and unanswered requests are lost (the data is in memory only either way). In a container it runs as PID 1, so `docker stop` waits for its timeout and then kills it.
+Both servers stop cleanly on Ctrl+C (SIGINT), Ctrl+Break, SIGTERM (`docker stop`) or when the console window is closed, following the shutdown sequence in [§7](#7-shutdown) and [reliability.md](reliability.md#3-graceful-shutdown).
 
 ## 2. The line protocol
 
@@ -103,7 +106,8 @@ Both servers read these environment variables at start-up (`MiniRedisServer` als
 | `MINIREDIS_TCP_MAX_CONNECTIONS` | `1024` | Connections open at once, 1–1000000; further clients are refused (see [§6](#6-sessions-limits-and-errors)) |
 | `MINIREDIS_TCP_MAX_LINE` | `1mb` | Longest request line: a number of bytes, optionally with `b`, `kb`, `mb` or `gb` (16 bytes to 64 MiB) |
 | `MINIREDIS_TCP_IDLE_TIMEOUT` | `0` | Seconds (0–604800) without traffic in either direction before a client is disconnected, including a client that stops reading its responses; `0` means never |
-| `MINIREDIS_TCP_ENABLED` | `1` | `1`/`0`, `true`/`false`, `on`/`off` or `yes`/`no`. In `MiniRedisServer`, a false value runs it without the TCP server. `MiniRedisTcpServer` ignores the setting but still refuses to start if the value is invalid |
+| `MINIREDIS_TCP_ENABLED` | `1` | `1`/`0`, `true`/`false`, `on`/`off` or `yes`/`no`. In `MiniRedisServer`, a false value runs it without the line-protocol server. `MiniRedisTcpServer` ignores the setting but still refuses to start if the value is invalid |
+| `MINIREDIS_TCP_MAX_RESPONSE` | `64mb` | Largest response, both protocols (1 KiB to 1 GiB). A larger one is replaced by `ERR Response too large (X bytes; limit Y bytes)`; the command itself has run |
 | `MINIREDIS_MAX_MEMORY` | unset | The database's memory limit, as for the CLI ([commands.md](commands.md#memory-limit-and-eviction)) |
 
 ```powershell
@@ -111,6 +115,8 @@ $env:MINIREDIS_TCP_PORT = "7000"; $env:MINIREDIS_TCP_WORKERS = "4"; .\build\Mini
 ```
 
 The code also accepts a task queue capacity (`TcpServerConfig::taskQueueCapacity`, default 1024: batches of commands waiting for a worker). It is not exposed as a variable.
+
+The RESP server takes the same settings, plus `MINIREDIS_RESP_ENABLED`, `MINIREDIS_RESP_HOST`, `MINIREDIS_RESP_PORT` and `MINIREDIS_RESP_MAX_REQUEST` ([protocol.md](protocol.md#5-configuration)). It has its own worker pool and its own connection limit.
 
 ## 4. The thread pool
 
@@ -177,7 +183,7 @@ When the server ends a session, it sends a FIN after the last response. It then 
 
 ## 7. Shutdown
 
-`TcpServer::stop()` (also called by its destructor, and by `MiniRedisTcpServer` on Ctrl+C) does this:
+`TcpServer::stop()` (also called by its destructor, and by both server programs on a shutdown signal) does this:
 1. Stops accepting connections.
 2. Shuts down the thread pool. Every batch already handed to it, running or queued, is executed, and its responses are queued. Lines still waiting in a connection's buffer are dropped. With the default queue of 1024 batches, a heavily loaded server can therefore still run many commands while it stops.
 3. Sends `BYE Server shutting down` to every client still connected.
@@ -208,14 +214,18 @@ So each command is atomic: concurrent `INCR`s lose no update, and `MGET` never s
 | `include/net/LineProtocol.hpp`, `src/net/LineProtocol.cpp` | `LineFramer` (request side), `encodeResponse`, `ResponseDecoder` (client side); pure, no sockets |
 | `include/net/ConnectionLimiter.hpp`, `src/net/ConnectionLimiter.cpp` | Connection slots |
 | `include/net/TcpServerConfig.hpp`, `src/net/TcpServerConfig.cpp` | Settings, validation, environment variables |
-| `include/net/TcpServer.hpp`, `src/net/TcpServer.cpp` | The server; `serviceLineHandler` connects it to `MiniRedisService` |
-| `include/net/TcpClient.hpp`, `src/net/TcpClient.cpp` | Blocking client used by `MiniRedisClient`, the tests and the benchmark |
+| `include/net/WireProtocol.hpp`, `src/net/WireProtocol.cpp` | The `WireProtocol` interface (framing, error and closing frames), its line and RESP implementations, `respServiceHandler` |
+| `include/net/RespProtocol.hpp`, `src/net/RespProtocol.cpp` | The RESP codec ([protocol.md](protocol.md)) |
+| `include/net/TcpServer.hpp`, `src/net/TcpServer.cpp` | The protocol-agnostic server; `serviceLineHandler` connects it to `MiniRedisService` |
+| `include/net/TcpClient.hpp`, `src/net/TcpClient.cpp` | Blocking line-protocol client used by `MiniRedisClient --line`, the tests and the benchmark |
+| `include/client/Client.hpp`, `src/client/Client.cpp` | The RESP client library (`miniredis_client`) |
 | `src/tcp_server_main.cpp`, `src/client_main.cpp` | `MiniRedisTcpServer`, `MiniRedisClient` |
 
 CMake: `ThreadPool.cpp` is part of `miniredis_core`. The networking code is the `miniredis_net` library, which links `miniredis_service`, and `ws2_32` on Windows. Tests:
 - `ThreadPool`: 18 tests;
 - `LineProtocol`: 20 tests (framer, encoder and decoder, limiter, configuration; no sockets);
-- `TcpServer`: 37 tests over real loopback sockets.
+- `TcpServer`: 37 tests over real loopback sockets;
+- `RespProtocol` and `RespServer`: 22 tests each ([protocol.md](protocol.md#9-code-layout-and-tests)).
 
 See [testing.md](testing.md#thread-pool-and-networking-tests).
 

@@ -263,6 +263,58 @@ Socket Socket::connectTo(const std::string& host, std::uint16_t port)
     throw NetworkError("cannot connect to " + host + ':' + std::to_string(port) + ": " + lastError);
 }
 
+Socket Socket::connectTo(const std::string& host, std::uint16_t port, std::chrono::milliseconds timeout)
+{
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + timeout;
+    const AddrInfoList addresses = resolve(host, port, false);
+    std::string lastError = "no usable address";
+    for (const addrinfo* info = addresses.get(); info != nullptr; info = info->ai_next) {
+        Socket socket(openSocket(*info));
+        if (!socket.valid()) {
+            lastError = describe(lastErrorCode());
+            continue;
+        }
+        socket.setNonBlocking(true);
+        if (::connect(toNative(socket.handle_), info->ai_addr, static_cast<SockLen>(info->ai_addrlen)) != 0) {
+            const int code = lastErrorCode();
+#ifdef _WIN32
+            const bool inProgress = code == WSAEWOULDBLOCK;
+#else
+            const bool inProgress = code == EINPROGRESS || code == EINTR;
+#endif
+            if (!inProgress) {
+                lastError = describe(code);
+                continue;
+            }
+            // Wait until the connection is established or fails.
+            std::vector<PollEntry> entries{PollEntry{socket.native()}};
+            entries[0].wantWrite = true;
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+            const int waitMs = static_cast<int>(std::clamp<std::chrono::milliseconds::rep>(left.count(), 0, INT_MAX));
+            if (pollSockets(entries, waitMs) == 0) {
+                throw NetworkTimeout("cannot connect to " + host + ':' + std::to_string(port) + ": timed out after " +
+                                     std::to_string(timeout.count()) + " ms");
+            }
+            int error = 0;
+            auto length = static_cast<SockLen>(sizeof(error));
+            if (getsockopt(toNative(socket.handle_), SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length) !=
+                0) {
+                error = lastErrorCode();
+            }
+            if (error != 0) {
+                lastError = describe(error);
+                continue;
+            }
+        }
+#ifdef SO_NOSIGPIPE
+        setOption(socket.handle_, SOL_SOCKET, SO_NOSIGPIPE, 1); // macOS / BSD
+#endif
+        return socket;
+    }
+    throw NetworkError("cannot connect to " + host + ':' + std::to_string(port) + ": " + lastError);
+}
+
 std::optional<Socket> Socket::accept(IoStatus* status)
 {
     const NativeSocket handle = ::accept(toNative(handle_), nullptr, nullptr);
@@ -332,6 +384,21 @@ std::uint16_t Socket::localPort() const
         return ntohs(reinterpret_cast<const sockaddr_in6*>(&address)->sin6_port);
     }
     return ntohs(reinterpret_cast<const sockaddr_in*>(&address)->sin_port);
+}
+
+std::string Socket::peerAddress() const
+{
+    sockaddr_storage address{};
+    auto length = static_cast<SockLen>(sizeof(address));
+    if (getpeername(toNative(handle_), reinterpret_cast<sockaddr*>(&address), &length) != 0) {
+        return "";
+    }
+    char host[NI_MAXHOST] = {};
+    if (getnameinfo(reinterpret_cast<const sockaddr*>(&address), length, host, sizeof host, nullptr, 0,
+                    NI_NUMERICHOST) != 0) {
+        return "";
+    }
+    return host;
 }
 
 IoResult Socket::send(const char* data, std::size_t size) noexcept

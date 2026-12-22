@@ -83,6 +83,33 @@ ConfigResult configFromEnvironment(
         config.maxMemoryBytes = setting.bytes;
     }
 
+    if (const auto limit = lookup("MINIREDIS_HTTP_RATE_LIMIT")) {
+        const std::string value = trim(*limit);
+        unsigned parsed = 0;
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+        if (value.empty() || error != std::errc{} || end != value.data() + value.size() || parsed > 100000) {
+            return {std::nullopt,
+                    "MINIREDIS_HTTP_RATE_LIMIT must be a number between 0 and 100000 (requests per second per "
+                    "client; 0 = no limit), got '" +
+                        value + "'"};
+        }
+        config.rateLimitPerSecond = parsed;
+    }
+
+    if (const auto secure = lookup("MINIREDIS_SECURE_COOKIES")) {
+        std::string value = trim(*secure);
+        for (char& c : value) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (value == "on" || value == "yes" || value == "true" || value == "1") {
+            config.secureCookies = true;
+        } else if (value == "off" || value == "no" || value == "false" || value == "0") {
+            config.secureCookies = false;
+        } else {
+            return {std::nullopt, "MINIREDIS_SECURE_COOKIES must be on or off, got '" + value + "'"};
+        }
+    }
+
     return {config, ""};
 }
 

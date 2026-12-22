@@ -10,9 +10,10 @@ const BANNER = 'MiniRedis - In-Memory Key-Value Store\nType HELP for available c
 interface TerminalOutputProps {
   entries: ConsoleEntry[];
   pendingCommands: string[];
+  onCopy: (text: string) => void;
 }
 
-export function TerminalOutput({ entries, pendingCommands }: TerminalOutputProps) {
+export function TerminalOutput({ entries, pendingCommands, onCopy }: TerminalOutputProps) {
   const endRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -28,6 +29,18 @@ export function TerminalOutput({ entries, pendingCommands }: TerminalOutputProps
             <span className="terminal__prompt">{PROMPT}</span>
             {entry.command}
           </pre>
+          <button
+            type="button"
+            className="terminal__copy"
+            onClick={(event) => {
+              event.stopPropagation();
+              onCopy(displayText(entry));
+            }}
+            title="Copy this output"
+            aria-label={`Copy the output of ${entry.command}`}
+          >
+            Copy
+          </button>
           {/* An empty output (e.g. GET of an empty value) prints an empty line, as in the CLI. */}
           <pre className={`terminal__line terminal__line--${entry.kind}`}>{displayText(entry) || '\u00a0'}</pre>
           {entry.kind === 'exit' && (

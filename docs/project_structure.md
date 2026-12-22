@@ -23,13 +23,27 @@ MiniRedis/
 │   ├── net/
 │   │   ├── Socket.hpp              RAII sockets (Winsock 2 / BSD), poll, loopback pair
 │   │   ├── LineProtocol.hpp        Request framing and OK/ERR/BYE response frames
+│   │   ├── RespProtocol.hpp        RESP2 encoders and incremental decoders
+│   │   ├── WireProtocol.hpp        Protocol interface used by TcpServer (line, RESP)
 │   │   ├── ConnectionLimiter.hpp   RAII connection slots
 │   │   ├── TcpServerConfig.hpp     TCP settings and MINIREDIS_TCP_* variables
 │   │   ├── TcpServer.hpp           I/O thread + thread pool TCP server
-│   │   └── TcpClient.hpp           Blocking client (MiniRedisClient, tests, benchmark)
+│   │   └── TcpClient.hpp           Blocking line-protocol client (MiniRedisClient --line, tests, benchmark)
+│   ├── client/Client.hpp           RESP client library (timeouts, pipelining, typed helpers)
+│   ├── processor/Reply.hpp         Typed command reply and its CLI text rendering
+│   ├── config/Config.hpp           Settings table, loader (file, environment, command line), validator, reload
+│   ├── security/Security.hpp       Users, roles, Argon2id hashing, login throttle, sessions, TCP guard
+│   ├── metrics/Metrics.hpp         Thread-safe counters, gauges, histograms; registry; Prometheus text
+│   ├── log/Logger.hpp              Structured, thread-safe logging with file rotation and redaction
+│   ├── persistence/
+│   │   ├── FileIo.hpp              Files with fsync, atomic replace, directory lock, CRC-32
+│   │   ├── Format.hpp              AOF record and snapshot encoding and validation
+│   │   └── PersistenceManager.hpp  Recovery, AOF writer, snapshots, write gate, status
 │   └── server/
 │       ├── MiniRedisService.hpp    Front end to one engine for concurrent requests (no network code)
 │       ├── ServerConfig.hpp        Server settings from environment variables
+│       ├── Health.hpp              Component health probes and HealthMonitor
+│       ├── ShutdownSignal.hpp      Signal handling that only sets a flag
 │       └── HttpServer.hpp          JSON HTTP API (implementation hides cpp-httplib)
 ├── src/                            Implementation, mirroring include/
 │   ├── cli/CLI.cpp
@@ -40,16 +54,25 @@ MiniRedis/
 │   ├── storage/ExpiryWorker.cpp
 │   ├── storage/MemoryLimit.cpp
 │   ├── concurrency/ThreadPool.cpp
-│   ├── net/                        Socket, LineProtocol, ConnectionLimiter, TcpServerConfig, TcpServer, TcpClient (.cpp)
+│   ├── net/                        Socket, LineProtocol, RespProtocol, WireProtocol, ConnectionLimiter, TcpServerConfig, TcpServer, TcpClient (.cpp)
+│   ├── client/Client.cpp           RESP client library
+│   ├── processor/Reply.cpp
+│   ├── config/Config.cpp
+│   ├── security/Security.cpp
+│   ├── metrics/Metrics.cpp
+│   ├── log/Logger.cpp
+│   ├── persistence/                FileIo, Format, PersistenceManager (.cpp)
 │   ├── server/
 │   │   ├── MiniRedisService.cpp
 │   │   ├── ProcessMemory.cpp       OS process memory (Windows / Linux)
 │   │   ├── ServerConfig.cpp
+│   │   ├── Health.cpp
+│   │   ├── ShutdownSignal.cpp
 │   │   └── HttpServer.cpp          Routes, JSON, CORS, error responses
 │   ├── main.cpp                    Composition root of the MiniRedis executable
 │   ├── server_main.cpp             Composition root of MiniRedisServer (HTTP + TCP, one database)
 │   ├── tcp_server_main.cpp         Composition root of MiniRedisTcpServer (TCP only)
-│   └── client_main.cpp             MiniRedisClient, the interactive TCP client
+│   └── client_main.cpp             MiniRedisClient, the interactive TCP client (RESP, or --line)
 ├── tests/
 │   ├── cli/CLITest.cpp             CLI unit tests (in-memory streams)
 │   ├── parser/ParserTest.cpp       Parser unit tests
@@ -62,17 +85,26 @@ MiniRedis/
 │   │   └── TcpServerTest.cpp       Real TCP server and clients on loopback ports
 │   ├── server/
 │   │   ├── ServiceTest.cpp         Service layer and configuration (no network)
-│   │   └── HttpApiTest.cpp         Real HTTP server on a loopback port (server option only)
+│   │   ├── HttpApiTest.cpp         Real HTTP server on a loopback port (server option only)
+│   │   └── HttpSecurityTest.cpp    Sessions, CSRF, roles, throttling, headers (server option only)
+│   ├── security/SecurityTest.cpp   Roles, hashing, users file, throttle, sessions, TCP logins
+│   ├── metrics/MetricsTest.cpp     Concurrency, percentiles, Prometheus format, service and TCP series
+│   ├── config/ConfigTest.cpp       File syntax, precedence, validation, --print-config, reload
+│   ├── persistence/PersistenceTest.cpp  Formats, recovery cases, disk-full injection, crash-restart of the executables
 │   ├── stress/StressTest.cpp       Large and long workloads
 │   └── e2e/
 │       ├── RunScenario.cmake       Runs the real executable and compares output
 │       └── scenarios/              14 scenarios: <name>.in + <name>.expected
 ├── benchmarks/
-│   ├── CMakeLists.txt              The four benchmark targets
+│   ├── CMakeLists.txt              The eight benchmark targets
 │   ├── Benchmark.cpp               Benchmark harness (not part of CTest)
 │   ├── ConcurrencyBenchmark.cpp    Lock cost and multithreaded throughput (not part of CTest)
 │   ├── ThreadPoolBenchmark.cpp     Thread pool overhead, scaling, queue pressure
-│   └── TcpBenchmark.cpp            TCP connection time, latency percentiles, throughput, saturation
+│   ├── TcpBenchmark.cpp            TCP connection time, latency percentiles, throughput, saturation
+│   ├── RespBenchmark.cpp           RESP codec throughput; RESP versus line protocol over loopback
+│   ├── SoakBenchmark.cpp           Long mixed load: memory, latency and errors over time
+│   ├── PersistenceBenchmark.cpp    Cost of each AOF sync policy; snapshot and recovery time
+│   └── MetricsBenchmark.cpp        Cost of metrics: primitives, commands on versus off, scrapes
 ├── web/                            Web GUI: React + TypeScript + Vite (see docs/web_gui.md)
 │   ├── package.json, package-lock.json, tsconfig.json, vite.config.ts, index.html
 │   ├── .env.example                VITE_API_BASE_URL
@@ -117,6 +149,8 @@ Several directories also contain an empty `.gitkeep` file: the four module direc
 | [project_overview.md](project_overview.md) | What MiniRedis is, scope, relation to Redis |
 | [architecture.md](architecture.md) | Layers, command flow, diagrams, design principles |
 | [networking.md](networking.md) | Thread pool, TCP line protocol, server design, client, configuration |
+| [protocol.md](protocol.md) | RESP wire format, replies, limits, client library, `MiniRedisClient` |
+| [reliability.md](reliability.md) | Lifecycle, graceful shutdown, health checks, logging, error isolation, backpressure |
 | [modules.md](modules.md) | Per-module API and behaviour reference |
 | [commands.md](commands.md) | Command syntax and exact output |
 | [web_gui.md](web_gui.md) | The web GUI: sections, state, code layout, local use |

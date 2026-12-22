@@ -30,8 +30,9 @@ This document explains the main technical decisions visible in the code, and wha
 - **Benefits:** quick rebuilds; single-configuration builds with an explicit `CMAKE_BUILD_TYPE`.
 - **Limitations:** an extra tool to install. Nothing in the project requires Ninja; other generators should work but have not been tested.
 
-### Standard library only
-- **Decision:** no third-party libraries in the product, the tests or the benchmark.
+### Standard library first; libsodium for cryptography
+- **Update (security):** authentication needs password hashing, secure random numbers and constant-time comparison. Writing these is exactly the kind of code a project should not write itself. libsodium (Argon2id) is therefore the one required third-party library. It was chosen over OpenSSL (larger, harder to use safely) and Windows CNG (PBKDF2 only, and Windows only); see [security.md](security.md#11-why-libsodium). Everything else below still holds.
+- **Decision:** no other third-party libraries in the product, the tests or the benchmark.
 - **Reason:** the project is about understanding what happens underneath. Fewer dependencies also mean nothing to download or keep in version sync, and nothing that could break the build.
 - **Benefits:** the project builds from a fresh clone with only a compiler, CMake and Ninja. All code that runs is either the project's own code or the standard library.
 - **Limitations:**
@@ -82,7 +83,7 @@ This document explains the main technical decisions visible in the code, and wha
 - **Limitations:**
   - No command shows or uses versions yet; they are reachable only through `StorageEngine::version()`.
   - The node is 8 bytes larger (88 instead of 80 bytes), which raised the measured overhead for short entries from 102.8 to 110.8 bytes ([performance.md](performance.md#step-2-memory-re-measurement)).
-  - Versions are per engine and are lost on exit, like the data.
+  - Versions are per engine. Without persistence they are lost on exit, like the data; with it they are stored and restored ([persistence.md](persistence.md)).
 - **Alternatives:** a timestamp (not unique and not monotonic across clock changes), or a per-key counter (cannot order writes to different keys).
 
 ### One command table shared by parser, processor and help
@@ -220,11 +221,30 @@ This document explains the main technical decisions visible in the code, and wha
   - Memory freed by deletions stays in the C runtime heap.
   - A pool or arena allocator could reduce both, but this was not implemented or measured.
 
-### Volatile in-memory storage
-- **Decision:** data lives only in process memory and is lost when the program ends.
-- **Reason:** the project's focus is the in-memory engine and its architecture. Persistence is a separate, substantial feature (file formats, crash consistency).
-- **Benefits:** maximum simplicity and speed, and no file I/O.
-- **Limitations:** no durability at all. See [limitations_and_future_scope.md](limitations_and_future_scope.md).
+### Optional persistence: append-only file plus snapshots
+- **Decision:** data lives in memory. When `MINIREDIS_PERSISTENCE=on`, the following also apply:
+  - every write is recorded in an append-only file (AOF), as one checksummed record per write operation;
+  - snapshots, written to a temporary file and atomically renamed, compact that log;
+  - recovery loads the snapshot and replays the log.
+
+  Persistence is off by default. The full design is in [persistence.md](persistence.md).
+- **Reasons:**
+  - **Both mechanisms are needed.** A snapshot alone loses everything since the last one. A log alone grows without bound and is slow to replay.
+  - **Records come from the engine, not the command text.** The engine's journal hook records each operation's *effect* under its lock. AOF order is then exactly the order of effect. `INCR` stores a value, `MSET` stays atomic, and evictions are replayed.
+  - **The CRC on every record** separates a write torn by a crash (only ever at the very end, which is safe to cut off) from real corruption (refused, never silently dropped).
+  - **Expiry times are stored as wall-clock times**, so TTLs survive a restart.
+  - **The write gate** in the processor makes it impossible to report a failed disk write as success.
+- **Benefits:**
+  - a choice between `always` (nothing acknowledged is ever lost), `everysec` and `no`;
+  - recovery covers every crash point, and every crash point is tested;
+  - a write costs about 2 µs with `everysec` ([benchmark_results/persistence.md](benchmark_results/persistence.md)).
+- **Limitations:**
+  - A snapshot copies the data under the lock, which briefly needs double the memory and blocks writes for the copy.
+  - After a disk failure, writes are refused until a restart.
+- **Alternatives:**
+  - Text AOF of the commands, as Redis does: simple, but the replay must re-run the logic, and `INCR` or eviction would need care.
+  - `fork()` snapshots: not available on Windows.
+  - An embedded database such as SQLite: a dependency, and much less to learn from.
 
 ### Console I/O configuration
 - **Decision:** `main` disables C stdio synchronisation and unties `std::cin` from `std::cout`, but the CLI keeps flushing the prompt before every read.

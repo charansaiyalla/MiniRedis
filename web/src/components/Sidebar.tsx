@@ -1,9 +1,12 @@
-export type Section = 'dashboard' | 'console' | 'keys';
+export type Section = 'dashboard' | 'console' | 'keys' | 'monitoring' | 'info' | 'settings';
 
 export const SECTIONS: ReadonlyArray<{ id: Section; label: string; hint: string }> = [
-  { id: 'dashboard', label: 'Dashboard', hint: 'Key count and memory' },
+  { id: 'dashboard', label: 'Dashboard', hint: 'Keys, memory, activity' },
   { id: 'console', label: 'CLI Console', hint: 'Run commands' },
-  { id: 'keys', label: 'Key Browser', hint: 'Stored entries' },
+  { id: 'keys', label: 'Key Browser', hint: 'Search stored entries' },
+  { id: 'monitoring', label: 'Monitoring', hint: 'Throughput and latency' },
+  { id: 'info', label: 'Server Info', hint: 'Version, health, configuration' },
+  { id: 'settings', label: 'Settings', hint: 'Updates, account, users' },
 ];
 
 interface SidebarProps {

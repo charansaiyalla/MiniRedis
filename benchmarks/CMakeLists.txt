@@ -40,3 +40,31 @@ add_executable(
     TcpBenchmark.cpp
 )
 target_link_libraries(miniredis_tcp_bench PRIVATE miniredis_net miniredis_warnings)
+
+# RESP: codec throughput, and RESP vs the line protocol over loopback.
+add_executable(
+    miniredis_resp_bench
+    RespBenchmark.cpp
+)
+target_link_libraries(miniredis_resp_bench PRIVATE miniredis_client miniredis_warnings)
+
+# Soak: sustained mixed load on both protocols, connection churn, memory.
+add_executable(
+    miniredis_soak_bench
+    SoakBenchmark.cpp
+)
+target_link_libraries(miniredis_soak_bench PRIVATE miniredis_client miniredis_warnings)
+
+# Persistence: cost of each AOF sync policy; snapshot and recovery time.
+add_executable(
+    miniredis_persistence_bench
+    PersistenceBenchmark.cpp
+)
+target_link_libraries(miniredis_persistence_bench PRIVATE miniredis_core miniredis_warnings)
+
+# Metrics: cost of instrumentation (on versus off) and of a scrape.
+add_executable(
+    miniredis_metrics_bench
+    MetricsBenchmark.cpp
+)
+target_link_libraries(miniredis_metrics_bench PRIVATE miniredis_service miniredis_warnings)

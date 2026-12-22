@@ -12,8 +12,9 @@ There is no install step: the build produces executables that you run from the b
 | CMake | 3.20 or newer | `cmake_minimum_required(VERSION 3.20)` |
 | Ninja | any recent version | The documented workflow uses `-G Ninja`. Other CMake generators should also work but have not been tested. |
 | Git | any | To clone the repository |
+| libsodium | 1.0.18 or newer | Password hashing (Argon2id) and secure random numbers for authentication ([security.md](security.md#11-why-libsodium)). MSYS2: `pacman -S mingw-w64-x86_64-libsodium`; Debian/Ubuntu: `apt install libsodium-dev`; macOS: `brew install libsodium`. CMake stops with these instructions if it is missing. |
 
-No third-party libraries are needed; the tests and benchmarks have no external dependencies either.
+libsodium is the only required third-party library. The tests and benchmarks need nothing else. The optional HTTP server downloads two header-only libraries (see below).
 
 **Windows (MSYS2).** Install MSYS2, then in an MSYS2 terminal:
 
@@ -87,8 +88,9 @@ Build individual targets:
 | `storage_engine_tests`, `parser_tests`, `command_processor_tests`, `cli_tests`, `concurrency_tests`, `thread_pool_tests`, `stress_tests` | Test executables in `build/` |
 | `miniredis_bench`, `miniredis_concurrency_bench`, `miniredis_threadpool_bench`, `miniredis_tcp_bench` | Benchmark executables in `build/benchmarks/` (only when `MINIREDIS_BUILD_BENCHMARKS` is `ON`) |
 | `miniredis_service`, `service_tests` | Service layer used by the servers, and its tests (always built; no third-party code) |
-| `miniredis_net`, `line_protocol_tests`, `tcp_server_tests` | Sockets, line protocol, TCP server and client, and their tests (always built; no third-party code; links `ws2_32` on Windows) |
-| `MiniRedisTcpServer`, `MiniRedisClient` | The TCP server and the interactive TCP client |
+| `miniredis_net`, `line_protocol_tests`, `tcp_server_tests`, `resp_protocol_tests` | Sockets, line protocol, RESP codec, TCP server and client, and their tests (always built; no third-party code; links `ws2_32` on Windows) |
+| `miniredis_client`, `resp_server_tests` | The RESP client library and its tests against a real server |
+| `MiniRedisTcpServer`, `MiniRedisClient` | The TCP server (line protocol and RESP) and the interactive TCP client |
 | `MiniRedisServer`, `http_api_tests` | HTTP server (which also runs the TCP server) and its API tests (only when `MINIREDIS_BUILD_SERVER` is `ON`) |
 
 ```powershell
@@ -123,14 +125,14 @@ Get-Content commands.txt | .\build\MiniRedis.exe
 ### TCP server and client
 
 ```powershell
-# Terminal 1: serve one database on 127.0.0.1:6380 (Ctrl+C stops it)
+# Terminal 1: serve one database: line protocol on 127.0.0.1:6380, RESP on 127.0.0.1:6381 (Ctrl+C stops it)
 .\build\MiniRedisTcpServer.exe
 
-# Terminal 2: interactive client (optional arguments: host port)
+# Terminal 2: interactive client over RESP (optional arguments: [--line] host port)
 .\build\MiniRedisClient.exe
 ```
 
-The server prints its address, worker count and connection limit at startup. Settings come from `MINIREDIS_TCP_HOST`, `MINIREDIS_TCP_PORT`, `MINIREDIS_TCP_WORKERS`, `MINIREDIS_TCP_MAX_CONNECTIONS`, `MINIREDIS_TCP_MAX_LINE`, `MINIREDIS_TCP_IDLE_TIMEOUT` and `MINIREDIS_MAX_MEMORY`; see [networking.md](networking.md#3-configuration). If the port is in use, the server exits with an error naming it. Choose another with `$env:MINIREDIS_TCP_PORT = "7000"`.
+The server prints its address, worker count and connection limit at startup. Settings come from `MINIREDIS_TCP_HOST`, `MINIREDIS_TCP_PORT`, `MINIREDIS_TCP_WORKERS`, `MINIREDIS_TCP_MAX_CONNECTIONS`, `MINIREDIS_TCP_MAX_LINE`, `MINIREDIS_TCP_IDLE_TIMEOUT`, `MINIREDIS_RESP_PORT` and `MINIREDIS_MAX_MEMORY`; see [networking.md](networking.md#3-configuration) and [protocol.md](protocol.md#5-configuration). If the port is in use, the server exits with an error naming it. Choose another with `$env:MINIREDIS_TCP_PORT = "7000"`.
 
 ## Running tests and benchmarks
 
@@ -166,13 +168,15 @@ Expected output (the worker count depends on the machine):
 
 ```
 TCP line protocol on 127.0.0.1:6380 (16 worker threads, at most 1024 connections)
+RESP protocol on 127.0.0.1:6381 (16 worker threads, at most 1024 connections)
 MiniRedisServer listening on http://127.0.0.1:8080
 Allowed browser origins: http://localhost:5173 http://127.0.0.1:5173
 Memory limit: none
-Data is kept in memory only and is lost when the server stops.
+Persistence: off (data is kept in memory only and lost when the server stops; MINIREDIS_PERSISTENCE=on keeps it)
+Press Ctrl+C to stop.
 ```
 
-The HTTP API and the TCP port serve the same database: a key set with `MiniRedisClient` appears in the web GUI, and the reverse. Press Ctrl+C to stop it. Settings come from environment variables; see [api.md](api.md#configuration) and, for TCP, [networking.md](networking.md#3-configuration). If port 6380 is taken, the server exits with an error naming it; set `MINIREDIS_TCP_PORT` to another port, or `MINIREDIS_TCP_ENABLED=0`. In PowerShell:
+The HTTP API and the TCP port serve the same database: a key set with `MiniRedisClient` appears in the web GUI, and the reverse. Press Ctrl+C to stop it. Settings come from environment variables; see [api.md](api.md#configuration) and, for TCP, [networking.md](networking.md#3-configuration). If port 6380 or 6381 is taken, the server exits with an error naming it; set `MINIREDIS_TCP_PORT` / `MINIREDIS_RESP_PORT` to another port, or `MINIREDIS_TCP_ENABLED=0` / `MINIREDIS_RESP_ENABLED=0`. In PowerShell:
 
 ```powershell
 $env:PORT = "9000"; .\build-server\MiniRedisServer.exe

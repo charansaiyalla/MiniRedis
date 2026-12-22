@@ -506,9 +506,12 @@ struct TcpServerConfig {
     std::size_t maxConnections = 1024;
     std::size_t maxLineBytes = kDefaultMaxLineBytes;
     std::chrono::milliseconds idleTimeout{0};   // 0 = never
+    std::size_t maxRequestBytes = 8 MiB;        // RESP requests
+    std::size_t maxResponseBytes = 64 MiB;      // both protocols
 };
 std::string validate(const TcpServerConfig&);   // "" if valid
-TcpConfigResult tcpConfigFromEnvironment(lookup);  // MINIREDIS_TCP_* variables
+TcpConfigResult tcpConfigFromEnvironment(lookup);   // MINIREDIS_TCP_* variables
+TcpConfigResult respConfigFromEnvironment(lookup);  // the TCP settings, then MINIREDIS_RESP_*
 ```
 
 ### TcpServer (`include/net/TcpServer.hpp`)
@@ -531,14 +534,113 @@ public:
 
 The line handler runs on worker threads, several at once, so it must be thread-safe. If it throws, the client receives `ERR Internal error: <what>`. Internals (the I/O loop, backpressure, linger on close, shutdown order) are described in [networking.md](networking.md#5-how-the-server-works).
 
+### WireProtocol and RESP (`include/net/WireProtocol.hpp`, `include/net/RespProtocol.hpp`)
+
+```cpp
+using Request = std::vector<std::string>;
+struct EncodedReply { std::string bytes; bool closeSession = false; };
+using RequestHandler = std::function<EncodedReply(Request&)>;
+
+class WireProtocol {             // what TcpServer needs from a protocol
+    virtual std::string_view name() const;
+    virtual std::unique_ptr<RequestDecoder> makeDecoder() const;   // framing, per connection
+    virtual std::size_t maxRequestBytes() const;
+    virtual std::string encodeError(std::string_view) const;       // busy, internal error, too large
+    virtual std::string encodeClosing(std::string_view) const;     // idle timeout, shutdown
+};
+std::shared_ptr<const WireProtocol> makeLineProtocol(std::size_t maxLineBytes);
+std::shared_ptr<const WireProtocol> makeRespProtocol(std::size_t maxRequestBytes);
+RequestHandler respServiceHandler(server::MiniRedisService&);
+
+// TcpServer gains a second constructor:
+TcpServer(std::shared_ptr<const WireProtocol>, RequestHandler, TcpServerConfig);
+```
+
+`RespProtocol.hpp` holds `encodeRespReply`, `encodeRespCommand`, `RespRequestDecoder` (server side, enforces the request size and argument count limits) and `RespReplyDecoder` (client side, with `RespReplyLimits`). The wire format is in [protocol.md](protocol.md).
+
+### Reply (`include/processor/Reply.hpp`)
+
+`Reply` is the typed result of a command: `SimpleString`, `Error`, `Integer`, `BulkString`, `Null` or `Array` (nested). `CommandProcessor::executeReply` returns it with the status; `execute` returns `renderReply(reply)`, the CLI text.
+
+### Client (`include/client/Client.hpp`)
+
+The RESP client library: `connect`, `disconnect`, `isConnected`, `execute`, `executeBatch` and typed helpers, with `ClientOptions` for timeouts and reconnecting. Exceptions: `ConnectionError`, `TimeoutError`, `CommandError`. It never retries a command. See [protocol.md](protocol.md#6-client-library).
+
 ### TcpClient (`include/net/TcpClient.hpp`)
 
 A blocking client: `request(line)` sends one line and returns its `Response`. `sendRaw`, `readResponse` and `waitForClose` support pipelining and protocol tests. An optional receive timeout makes every wait bounded. It is not thread-safe: use one per thread.
+
+## Security
+
+`include/security/Security.hpp`, `src/security/Security.cpp`; full description in [security.md](security.md).
+
+| Class or function | Responsibility |
+|---|---|
+| `Role`, `Access`, `commandAccess()`, `allows()` | The three roles; the access each command needs. An exhaustive `switch` with no `default`, so an unclassified command is a compiler warning and is denied |
+| `hashPassword()`, `verifyPassword()`, `randomToken()`, `constantTimeEquals()` | Thin wrappers over libsodium (Argon2id, `randombytes_buf`, `sodium_memcmp`). At most two hashes run at a time |
+| `UserStore` | Users in a text file of hashes; every change is written to a temporary file and atomically replaced first; protects the last admin. Readers–writer lock |
+| `LoginThrottle` | Failures per user name and per client address; lockout |
+| `SessionStore` | HTTP sessions keyed by a BLAKE2b hash of the token; idle and absolute expiry |
+| `Security` | The facade the servers share: opens the users file, creates the first admin, `login()` (the same cost and message for unknown users), `identity()` (the current role) |
+| `guardRequest()` | Runs before each TCP or RESP request: answers `AUTH` and the user commands, refuses what the connection may not run |
+
+The TCP server gives each connection a `net::ConnectionContext` (its id, the peer address, and the handler's state, here the logged-in user). It sets `currentConnection()` while that connection's batch runs. `HttpServer` checks the session cookie, the CSRF token and the role in `authorize()`.
+
+## Metrics
+
+`include/metrics/Metrics.hpp`, `src/metrics/Metrics.cpp`; full description in [metrics.md](metrics.md).
+
+| Class or function | Responsibility |
+|---|---|
+| `Counter`, `Gauge` | Lock-free values, split into 8 cache-line shards (one per thread) and added up when read |
+| `Histogram` | Durations in 22 buckets (1 µs to 10 s) plus count, sum, minimum and maximum; `Snapshot::quantileNanos()` estimates percentiles by interpolation; `merge()` |
+| `MetricsRegistry` | Families by name and labels; `counter()`, `gauge()`, `histogram()` return a stable reference; `function()` adds a series read at collection and returns a `Registration` that removes it; `collect()`, `renderPrometheus()`, `setEnabled()` |
+| `MiniRedisService::metrics()` | The registry every server shares. The service records each command's count, errors and duration, and registers the database and persistence series |
+| `net::registerServerMetrics()` | Connection, byte, command and thread-pool series of one TCP server |
+
+`HttpServer` adds request counts, request latency, rate-limit refusals, logins and sessions, and serves `GET /metrics` and `GET /api/metrics`.
+
+## Persistence
+
+Optional; off unless `MINIREDIS_PERSISTENCE=on`. Full design: [persistence.md](persistence.md).
+
+### PersistenceManager (`include/persistence/PersistenceManager.hpp`)
+
+- **Lifetime.** `PersistenceManager(config)` creates and locks the data directory, and checks that it is writable. Then:
+  - `recover(engine, maxMemory)` loads `dump.mrdb` and replays the AOF segments. It returns a `RecoveryReport`, or throws `RecoveryError` for corruption, an incompatible format or data over the memory limit.
+  - `start(engine)` installs the engine journal and starts the writer and maintenance threads.
+  - `snapshotNow()` writes a snapshot and compacts the AOF.
+  - `stop()` takes a final snapshot, flushes and closes. It is idempotent.
+- **Monitoring.** `status()` reports the policy, segment, sequence numbers, sync and snapshot times, failures and the recovery summary.
+- **Write gate.** The manager implements `processor::WriteGate`.
+- **Configuration.** `persistenceConfigFromEnvironment` reads `MINIREDIS_PERSISTENCE`, `MINIREDIS_DATA_DIR`, `MINIREDIS_AOF_FSYNC`, `MINIREDIS_SNAPSHOT_INTERVAL`, `MINIREDIS_AOF_REWRITE_SIZE` and `MINIREDIS_AOF_TRUNCATE_CORRUPT`. `describePersistence` gives the start-up line.
+
+### Format and FileIo (`include/persistence/Format.hpp`, `include/persistence/FileIo.hpp`)
+
+- **Format.**
+  - `encodeAofHeader` and `appendAofRecord` write the AOF.
+  - `scanAof(content, lastSegment)` reads a segment. It reports `Clean`, `TruncatedTail`, `Corrupt` or `Incompatible`, together with the valid prefix.
+  - `SnapshotWriter` streams a snapshot with a running CRC.
+  - `decodeSnapshot` validates and loads one, throwing `FormatError` if it is invalid.
+- **FileIo.**
+  - `File` wraps a file with `write` (every byte or `IoError`), `sync`, `truncate` and `readAll`.
+  - `replaceFile` is the atomic rename; `syncDirectory` makes it durable.
+  - `DirectoryLock` keeps a second process out of the data directory.
+  - `crc32` computes the checksums.
+  - `injectWriteFailureAfter` simulates a full disk in tests.
+
+### Engine and processor hooks
+
+- `StorageEngine::setJournal(Journal)`: called once per write operation, under the engine lock, with the group of `Mutation`s it made: `Set`, `Delete`, `Clear`, `Expire` or `Persist`.
+- `StorageEngine::snapshot(atomically)`: copies every live entry, least recently used first, under the lock. It runs `atomically` at the same instant.
+- `applyMutation` and `restoreLastVersion`: used by recovery.
+- `CommandInfo::writes`: marks the nine write commands.
+- `CommandProcessor::setWriteGate(WriteGate*)`: installs the gate.
 
 ### Executables
 
 | Target | Source | Notes |
 |---|---|---|
-| `MiniRedisTcpServer` | `src/tcp_server_main.cpp` | Service + TCP server; `MINIREDIS_TCP_*` and `MINIREDIS_MAX_MEMORY`; stops on SIGINT/SIGTERM |
-| `MiniRedisClient` | `src/client_main.cpp` | `MiniRedisClient [host] [port]`; prompt only when stdin is a terminal; `Error: ` prefix for `ERR`; exits after `BYE` (status 0), on end of input (0) or on a connection error (1) |
-| `MiniRedisServer` | `src/server_main.cpp` | HTTP server and, unless `MINIREDIS_TCP_ENABLED=0`, a TCP server on the same `MiniRedisService` |
+| `MiniRedisTcpServer` | `src/tcp_server_main.cpp` | Service + TCP server; `MINIREDIS_TCP_*`, `MINIREDIS_MAX_MEMORY` and the persistence variables; stops on SIGINT/SIGTERM |
+| `MiniRedisClient` | `src/client_main.cpp` | `MiniRedisClient [--line] [host] [port]`; RESP by default (6381), `--line` for the line protocol (6380); prompt only when stdin is a terminal; `Error: ` prefix for errors; exits after QUIT/EXIT or `BYE` (status 0), on end of input (0) or on a connection error (1) |
+| `MiniRedisServer` | `src/server_main.cpp` | HTTP server and, unless disabled, a line-protocol and a RESP server on the same `MiniRedisService` |

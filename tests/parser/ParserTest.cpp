@@ -590,6 +590,53 @@ void expireTtlPersistArguments()
 }
 } // namespace
 
+// --- parseArguments (RESP requests) ---
+
+void parseArgumentsBuildsCommands()
+{
+    const Parser parser;
+    const ParseResult set = parser.parseArguments({"set", "my key", "a value\r\nwith lines", "ex", "10"});
+    const auto* command = std::get_if<Command>(&set);
+    CHECK(command != nullptr);
+    if (command != nullptr) {
+        CHECK(command->type == CommandType::SET);
+        CHECK(command->arguments == (std::vector<std::string>{"my key", "a value\r\nwith lines", "EX", "10"}));
+    }
+    const ParseResult empty = parser.parseArguments({"SET", "k", ""});
+    CHECK(std::get_if<Command>(&empty) != nullptr);
+    const ParseResult mset = parser.parseArguments({"MSET", "a", "", "b", "x y"});
+    CHECK(std::get_if<Command>(&mset) != nullptr);
+    // A third argument other than EX is passed through for the processor.
+    const ParseResult option = parser.parseArguments({"SET", "k", "v", "PX", "5"});
+    const auto* withOption = std::get_if<Command>(&option);
+    CHECK(withOption != nullptr && withOption->arguments.at(2) == "PX");
+}
+
+void parseArgumentsReportsErrorsLikeParse()
+{
+    const Parser parser;
+    const auto message = [&](std::vector<std::string> arguments) {
+        const ParseResult result = parser.parseArguments(std::move(arguments));
+        const auto* error = std::get_if<ParseError>(&result);
+        return error != nullptr ? error->message : std::string("<no error>");
+    };
+    const auto lineMessage = [&](const std::string& line) {
+        const ParseResult result = parser.parse(line);
+        const auto* error = std::get_if<ParseError>(&result);
+        return error != nullptr ? error->message : std::string("<no error>");
+    };
+    CHECK(message({}) == lineMessage(""));
+    CHECK(message({"NOPE"}) == lineMessage("NOPE"));
+    CHECK(message({"GET"}) == lineMessage("GET"));
+    CHECK(message({"GET", "a", "b"}) == lineMessage("GET a b"));
+    CHECK(message({"SET", "k", "v", "EX"}).find("expected 2 (or 4 with EX), got 3") != std::string::npos);
+    CHECK(message({"PING", "x"}) == lineMessage("PING x"));
+    // A long or binary "name" is shortened and made printable.
+    const std::string shown = message({std::string(200, 'Z') + std::string("\n\0", 2)});
+    CHECK(shown.size() < 120);
+    CHECK(shown.find('\n') == std::string::npos);
+}
+
 int main()
 {
     const std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -644,6 +691,8 @@ int main()
         {"SET without the EX option is unchanged", setWithoutExOptionIsUnchanged},
         {"SET EX requires a value", setExRequiresAValue},
         {"EXPIRE, TTL and PERSIST arguments", expireTtlPersistArguments},
+        {"parseArguments builds commands", parseArgumentsBuildsCommands},
+        {"parseArguments reports errors like parse", parseArgumentsReportsErrorsLikeParse},
     };
 
     std::size_t failedTests = 0;

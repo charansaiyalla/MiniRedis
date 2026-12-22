@@ -31,7 +31,6 @@ using miniredis::storage::IncrementResult;
 using miniredis::storage::StorageEngine;
 using miniredis::storage::TtlStatus;
 
-constexpr std::string_view kNil = "(nil)";
 
 // Parses an expiry argument (EXPIRE key seconds, SET ... EX seconds): a
 // base-10 whole number from 1 to StorageEngine::kMaxTtl seconds, nothing
@@ -71,14 +70,24 @@ std::string memoryLimitMessage(const miniredis::storage::MemoryLimitError& e)
            ") even after evicting every other key. Nothing was changed.";
 }
 
-CommandResult success(std::string message)
+ReplyResult success(Reply reply)
 {
-    return {CommandStatus::SUCCESS, std::move(message)};
+    return {CommandStatus::SUCCESS, std::move(reply)};
 }
 
-CommandResult error(std::string message)
+ReplyResult ok()
 {
-    return {CommandStatus::ERROR, std::move(message)};
+    return success(Reply::simple("OK"));
+}
+
+ReplyResult integer(std::int64_t value)
+{
+    return success(Reply::number(value));
+}
+
+ReplyResult error(std::string message)
+{
+    return {CommandStatus::ERROR, Reply::error(std::move(message))};
 }
 
 // HELP: one line per command from the shared table, the usage padded so the
@@ -100,8 +109,9 @@ std::string helpText()
     return text;
 }
 
-// COMMANDS: the usage line of every command, from the same table.
-std::string commandList()
+// COMMANDS: the usage line of every command, from the same table, one per
+// line (a bulk string, like HELP and INFO).
+Reply commandList()
 {
     std::string text;
     for (const CommandInfo& info : miniredis::parser::commandTable()) {
@@ -110,14 +120,14 @@ std::string commandList()
         }
         text += info.usage;
     }
-    return text;
+    return Reply::bulk(std::move(text));
 }
 
 // INCR/DECR: the new value, or the reason nothing was changed.
-CommandResult incrementResult(const IncrementResult& result)
+ReplyResult incrementResult(const IncrementResult& result)
 {
     if (const auto* value = std::get_if<std::int64_t>(&result)) {
-        return success(std::to_string(*value));
+        return integer(*value);
     }
     switch (std::get<IncrementError>(result)) {
     case IncrementError::NotAnInteger:
@@ -136,7 +146,7 @@ CommandResult incrementResult(const IncrementResult& result)
 // std::invalid_argument StorageEngine would throw: it is an expected input
 // problem, not an exceptional one, and checking first keeps execute() free of
 // try/catch.
-std::optional<CommandResult> validate(const Command& command)
+std::optional<ReplyResult> validate(const Command& command)
 {
     const CommandInfo* info = miniredis::parser::findCommand(command.type);
     if (info == nullptr) {
@@ -168,20 +178,40 @@ CommandProcessor::CommandProcessor(miniredis::storage::StorageEngine& storage)
 
 CommandResult CommandProcessor::execute(const Command& command)
 {
+    ReplyResult result = executeReply(command);
+    return {result.status, renderReply(std::move(result.reply))};
+}
+
+ReplyResult CommandProcessor::executeReply(const Command& command)
+{
     if (auto problem = validate(command)) {
         return std::move(*problem);
+    }
+    const miniredis::parser::CommandInfo* info = miniredis::parser::findCommand(command.type);
+    const bool gated = gate_ != nullptr && info != nullptr && info->writes;
+    if (gated) {
+        if (auto refused = gate_->beforeWrite()) {
+            return error(std::move(*refused));
+        }
     }
     // A write the memory limit cannot accommodate is an expected outcome,
     // reported like any other refused command. The engine guarantees it
     // changed nothing.
+    ReplyResult result;
     try {
-        return dispatch(command);
+        result = dispatch(command);
     } catch (const miniredis::storage::MemoryLimitError& e) {
         return error(memoryLimitMessage(e));
     }
+    if (gated && result.status == CommandStatus::SUCCESS) {
+        if (auto failed = gate_->afterWrite()) {
+            return error(std::move(*failed));
+        }
+    }
+    return result;
 }
 
-CommandResult CommandProcessor::dispatch(const Command& command)
+ReplyResult CommandProcessor::dispatch(const Command& command)
 {
     // From here on the argument count is known to be correct, so indexing
     // the arguments vector is safe.
@@ -200,76 +230,76 @@ CommandResult CommandProcessor::dispatch(const Command& command)
                 return error(invalidTtlMessage());
             }
             storage_.set(args[0], args[1], *ttl);
-            return success("OK");
+            return ok();
         }
         storage_.set(args[0], args[1]);
-        return success("OK");
+        return ok();
 
     case CommandType::EXPIRE: {
         const auto ttl = parseTtlSeconds(args[1]);
         if (!ttl) {
             return error(invalidTtlMessage());
         }
-        return success(storage_.expire(args[0], *ttl) ? "1" : "0");
+        return integer(storage_.expire(args[0], *ttl) ? 1 : 0);
     }
 
     case CommandType::TTL: {
         const auto info = storage_.ttl(args[0]);
         switch (info.status) {
         case TtlStatus::Missing:
-            return success("-2");
+            return integer(-2);
         case TtlStatus::NoExpiry:
-            return success("-1");
+            return integer(-1);
         case TtlStatus::Expiring:
             // Rounded up: a key that still exists always reports at least 1,
             // and right after EXPIRE k 60 it reports 60.
-            return success(std::to_string(std::chrono::ceil<std::chrono::seconds>(info.remaining).count()));
+            return integer(std::chrono::ceil<std::chrono::seconds>(info.remaining).count());
         }
         return error("Unknown TTL status.");
     }
 
     case CommandType::PERSIST:
-        return success(storage_.persist(args[0]) ? "1" : "0");
+        return integer(storage_.persist(args[0]) ? 1 : 0);
 
     case CommandType::GET:
         // An empty stored value comes back as an engaged optional holding "",
-        // so it is reported as "" and never confused with a missing key.
-        // Not const, so the string returned by get() can be moved into the
-        // result instead of being copied a second time.
+        // so it is a bulk string "" and never confused with a missing key
+        // (Null, shown as "(nil)"). Not const, so the string returned by
+        // get() is moved into the reply instead of being copied again.
         if (auto value = storage_.get(args[0])) {
-            return success(std::move(*value));
+            return success(Reply::bulk(std::move(*value)));
         }
-        return success(std::string(kNil));
+        return success(Reply::null());
 
     case CommandType::DELETE:
-        return success(storage_.remove(args[0]) ? "1" : "0");
+        return integer(storage_.remove(args[0]) ? 1 : 0);
 
     case CommandType::EXISTS:
-        return success(storage_.exists(args[0]) ? "1" : "0");
+        return integer(storage_.exists(args[0]) ? 1 : 0);
 
     case CommandType::SIZE:
     case CommandType::DBSIZE:
-        return success(std::to_string(storage_.size()));
+        return integer(static_cast<std::int64_t>(storage_.size()));
 
     case CommandType::CLEAR:
     case CommandType::FLUSHDB:
         storage_.clear();
-        return success("OK");
+        return ok();
 
     case CommandType::HELP:
-        return success(helpText());
+        return success(Reply::bulk(helpText()));
 
     case CommandType::EXIT:
-        return {CommandStatus::EXIT, "Exiting MiniRedis."};
+        return {CommandStatus::EXIT, Reply::simple("Exiting MiniRedis.")};
 
     case CommandType::QUIT:
         // Ends the requesting session. In the native CLI the session is the
         // whole program, so this stops it like EXIT; a server keeps running
         // for its other clients.
-        return {CommandStatus::EXIT, "Session closed."};
+        return {CommandStatus::EXIT, Reply::simple("Session closed.")};
 
     case CommandType::PING:
-        return success("PONG");
+        return success(Reply::simple("PONG"));
 
     case CommandType::INCR:
         return incrementResult(storage_.incrementBy(args[0], 1));
@@ -278,25 +308,17 @@ CommandResult CommandProcessor::dispatch(const Command& command)
         return incrementResult(storage_.incrementBy(args[0], -1));
 
     case CommandType::MGET: {
-        // One numbered line per requested key, in the order given. A missing
-        // key shows (nil); an empty value shows nothing after "N) ". All
-        // values are read in one engine call, so they belong together even
-        // while other threads write.
-        const auto values = storage_.getMany(args);
-        std::string text;
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            if (i > 0) {
-                text += '\n';
-            }
-            text += std::to_string(i + 1);
-            text += ") ";
-            if (values[i]) {
-                text += *values[i];
-            } else {
-                text += kNil;
-            }
+        // One element per requested key, in the order given: its value, or
+        // Null if missing. Shown as numbered lines ("1) value", "2) (nil)").
+        // All values are read in one engine call, so they belong together
+        // even while other threads write.
+        auto values = storage_.getMany(args);
+        std::vector<Reply> elements;
+        elements.reserve(values.size());
+        for (auto& value : values) {
+            elements.push_back(value ? Reply::bulk(std::move(*value)) : Reply::null());
         }
-        return success(std::move(text));
+        return success(Reply::array(std::move(elements)));
     }
 
     case CommandType::MSET: {
@@ -307,7 +329,7 @@ CommandResult CommandProcessor::dispatch(const Command& command)
         }
         // All keys were validated above; setMany checks again before writing.
         storage_.setMany(pairs);
-        return success("OK");
+        return ok();
     }
 
     case CommandType::INFO: {
@@ -330,7 +352,7 @@ CommandResult CommandProcessor::dispatch(const Command& command)
         }
         text += "\neviction_policy:lru";
         text += "\ncommands:" + std::to_string(miniredis::parser::commandTable().size());
-        return success(std::move(text));
+        return success(Reply::bulk(std::move(text)));
     }
 
     case CommandType::COMMANDS:

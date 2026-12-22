@@ -22,100 +22,154 @@ flowchart LR
 
 The native CLI (`MiniRedis`) still exists and is unchanged. It is a separate program with its own in-memory database, so data typed there does not appear in the GUI, and the reverse. `MiniRedisServer` also serves its database over TCP ([networking.md](networking.md)), so data written with `MiniRedisClient` to that server does appear in the GUI.
 
-## Sections
+## Logging in
+
+With authentication on (`MINIREDIS_AUTH=on`, [security.md](security.md)) the GUI first asks `GET /api/session` who is logged in, and shows a login form if nobody is.
+
+- The password is sent once to `POST /api/login` and is never stored. The server answers with an `HttpOnly; SameSite=Strict` cookie that page scripts cannot read.
+- Every request is sent with `credentials: 'include'`. The CSRF token from the login answer is kept in memory only, not in `localStorage` or `sessionStorage`, and is sent as `X-CSRF-Token` on `POST`, `PUT` and `DELETE`. After a reload, `GET /api/session` returns it again.
+- When any request answers `401` (the session expired, was ended by a logout elsewhere, or the user was deleted), the GUI returns to the login form with "Your session ended".
+- The header shows the user name, a role badge and **Log out**. Logging in as someone else clears the console output and history.
+- With authentication off, there is no login and everything is allowed. The Settings page says so.
+
+### What each role sees
+
+The server enforces the roles. The GUI only hides controls that would be refused anyway, and explains why.
+
+| | Read-only | Read-write | Admin |
+| --- | --- | --- | --- |
+| Dashboard, Monitoring, Key Browser (view) | yes | yes | yes |
+| Console reads (`GET`, `TTL`, `INFO`, …) | yes | yes | yes |
+| Console writes, Key Browser **Delete** | refused; a notice and hints say so, and write examples are hidden | yes | yes |
+| `CLEAR` / `FLUSHDB` | refused | refused | yes |
+| Server Info configuration table | hidden | hidden | yes |
+| Change own password (Settings) | yes | yes | yes |
+| User management (Settings) | no | no | yes |
+
+## Pages
+
+The sidebar has six pages. The selected page is kept in the URL hash (`#dashboard`, `#console`, `#keys`, `#monitoring`, `#info`, `#settings`).
+
+### Live updates
+
+The Dashboard, Key Browser, Monitoring and Server Info pages refresh themselves:
+
+- **One request at a time.** A page asks again only after the previous answer has arrived, at the chosen interval: 2, 5 (default), 10 or 30 s, set in Settings. A slow server therefore never receives a growing queue of requests, and an old answer can never overwrite a newer one.
+- **Pause.** **Pause updates** in the header, or the Settings checkbox, stops polling on every page. Pages keep their last figures, and **Refresh** still updates a single page. Polling also stops while the browser tab is hidden, and resumes with an immediate request.
+- **Freshness indicator.** Each page shows **Live · updated hh:mm:ss**, **Paused**, or **Stale** in red. Stale means the last request failed or no answer came for more than twice the interval. Stale figures are dimmed, not removed.
+- The interval is the only thing stored in the browser (`localStorage`, key `miniredis.pollIntervalMs`).
 
 ### Dashboard
 
-Live figures from `GET /api/stats`, refreshed every 5 seconds, after every successful write from the console, and on **Refresh**.
+Live figures from `GET /api/stats` and `GET /api/metrics`.
 
 | Card | Source | Honesty label |
 | --- | --- | --- |
 | Total Keys | `keys`, the same number as `SIZE` | Exact |
-| Memory Used | `estimatedMemoryBytes`, a model of the engine's heap use (entries, long strings, TTL and LRU bookkeeping, buckets) | **Estimated** badge |
-| Memory Limit | `maxMemoryBytes`; "None" without a limit. With a limit, the note shows the share in use (`estimatedMemoryBytes` ÷ limit, truncated to one decimal like INFO's `memory_usage_percent`) | Exact limit; the share is of the estimate |
-| Keys with TTL | `expiringKeys`; the note shows `expiredKeys` and `evictedKeys` since the server started | Exact |
-| Stored Data | `dataBytes`, the summed length of keys and values | Exact |
-| Server Process | `processMemoryBytes`, working set or RSS from the OS | **OS reported** badge; "Unavailable" if the OS gives none |
+| Memory Used | `estimatedMemoryBytes`, a model of the engine's heap use | **Estimated** badge |
+| Memory Limit | `maxMemoryBytes`; with a limit, the share in use | Exact limit; the share is of the estimate |
+| Keys with TTL | `expiringKeys`, plus `expiredKeys` and `evictedKeys` since start | Exact |
+| Stored Data | `dataBytes` | Exact |
+| Server Process | `processMemoryBytes` from the OS | **OS reported** badge |
+| Commands Executed | `miniredis_commands_total`, all protocols | Exact |
+| Command Latency P99 | the command histogram since start; "—" before the first command | **Estimated** badge (bucket estimate) |
+| Open Connections | TCP clients of the line and RESP servers | Exact |
+| Persistence | healthy or FAILED, fsync policy, snapshots (only when persistence is on) | Exact |
 
-[api.md](api.md#get-apistats) explains what the estimate includes and leaves out.
+The metrics cards are left out when the server runs with `MINIREDIS_METRICS=off`.
 
 ### CLI Console
 
-A terminal-style console with a `miniredis>` prompt and the native CLI's banner.
+A terminal with a `miniredis>` prompt and the native CLI's banner. **Enter** sends the line to `POST /api/command`, and the engine's reply is printed exactly as the CLI prints it.
 
-- **Enter** sends the line to `POST /api/command`. The engine's reply is printed exactly as the CLI prints it, including the `Error: ` prefix for errors.
-- A blank line does nothing, as in the CLI.
-- Commands run strictly in the order typed, even when typed faster than the server answers.
-- **Up/Down** recall earlier commands of this page session.
-- **Clear history** empties the console. It does not touch the stored data. To delete data, run `CLEAR`.
-- `EXIT` and `QUIT` print their message (`Exiting MiniRedis.` or `Session closed.`) and a note that the shared server keeps running. The console stays usable.
-- After a successful write (`SET`, `MSET`, `INCR`, `DECR`, `DELETE`, `CLEAR`, `FLUSHDB`, `EXPIRE`, `PERSIST`) the dashboard and key browser reload from the server. Keys that expire on their own disappear on the next poll or refresh.
-- If the server cannot be reached, the console prints `Error: Could not reach the MiniRedis server at …`. It never invents a result.
-- The example chips (`SET username Charan`, …) only fill in the input. You still press Enter.
-
-Session history is held in React state only. It disappears on reload and is never written to `localStorage` or `sessionStorage`.
+- **Autocomplete.** While the first word is typed, matching commands are listed with their syntax. **Tab** (or a click) accepts one, and **↑/↓** move through the list. Commands the user's role may not run are marked "not allowed".
+- **Usage hint.** Once the command name is typed, its syntax and summary are shown under the input.
+- **History.** **↑/↓** recall earlier commands, up to 200, without repeats. **Esc** clears the input. History is kept in memory only: commands can contain values that should not be written to disk.
+- **Copy.** Each result has a **Copy** button (shown on hover or focus). **Copy all** copies the whole transcript. **Clear output** empties the screen and does not touch the data.
+- Commands run strictly in the order typed. A blank line does nothing. `EXIT`/`QUIT` print their message, and the console stays usable.
+- After a successful write, the Dashboard and Key Browser reload.
 
 ### Key Browser
 
-The stored entries from `GET /api/keys`, sorted by key.
+Server-side pages from `GET /api/keys?after=…&match=…&limit=…&valueLimit=200` ([api.md](api.md#get-apikeys)). Only one page is ever in the browser, so the size of the store does not matter.
 
-- **Refresh** reloads the listing. It also reloads after successful writes from this page's console and after the connection comes back.
-- An empty value is shown as *(empty string)*.
-- Values longer than 160 characters are shortened, with a **Show all (N characters)** toggle.
-- With no keys stored, an empty state suggests a first command.
-- With more than 1000 keys, a notice says only the first 1000, in key order, are listed.
-- When the server is unreachable, a message says so and shows no stale data.
+- **Filter.** Plain text finds keys that contain it (`user` becomes the pattern `*user*`). Text with `*` or `?` is used as a glob as typed (`user:*`, `session:??`).
+- **Paging.** 25, 50, 100 or 250 per page. **Next** uses the server's `nextCursor`. **Previous** steps back through the cursors already seen, so the server keeps no state. "51–100 of 124" counts the keys that match.
+- **Columns.** Key, a value preview of at most 200 bytes, the full size, and the remaining TTL. **Show all** fetches the full value with `GET key`.
+- **Delete** (read-write and admin) asks for confirmation, then runs `DELETE key`. Keys containing spaces cannot be sent on the command line, so they get no actions.
+- The page follows changes made elsewhere at the polling interval.
+
+### Monitoring
+
+Polls `GET /api/metrics` ([metrics.md](metrics.md)) and works out what happened between two readings:
+
+- **Rates**: commands and failing commands per second, TCP bytes in and out, HTTP requests.
+- **Latency of the interval**: average, P50, P95 and P99 of the commands executed since the previous reading. They are computed from the differences between the two readings' histogram buckets, the same way as the server and Prometheus, and are capped at the observed maximum. Since-start values (min, max, P99) are shown beside them.
+- **Gauges**: open connections, queued thread-pool tasks, keys, estimated memory.
+- **Charts** of the last 90 readings: commands per second, P99 latency, memory and connections. Each has one series in the accent colour, a hover crosshair with a tooltip, and **Show data** for the same numbers as a table. An interval with no commands leaves a gap in the latency chart instead of a false zero.
+- Per-command calls and errors since start; HTTP responses by class; rate-limited requests; logins (when authentication is on); persistence health and unsynced records.
+
+The history is kept in the page and is lost on reload. For long-term history, scrape `/metrics` with Prometheus.
+
+### Server Info
+
+`GET /api/info`, refreshed every 15 s: version, uptime, platform, compiler and build type, the HTTP address and rate limit, the TCP listeners, which features are on, and the health of every component. Administrators also see the effective configuration: every setting, its value (secrets shown as `***`), where it came from, and whether it reloads without a restart.
+
+### Settings
+
+- **Live updates**: the refresh interval and the pause switch.
+- **Your password** (authentication on): sets a new password with `PUT /api/users/<you>`.
+- **Users** (admins): list users; add one with a role; change a role; delete one after confirmation. The server refuses to remove or demote the last administrator.
 
 ### Header
 
-Shows the API base URL in use and a connection indicator: **Connecting…**, **Connected** (green) or **Disconnected**. It polls `GET /api/health` every 5 seconds. A failed data request triggers an immediate re-check. On reconnecting, all data is reloaded from the server, which matters after a restart because the database is then empty.
+The API base URL, **Pause updates**, the connection indicator (**Connecting…**, **Connected** or **Disconnected**, from `GET /api/health` every 5 s), and the user. On reconnecting, the session and all data are reloaded from the server.
 
 ## Where state lives
 
 | State | Where | Lifetime |
 | --- | --- | --- |
-| Keys and values | `StorageEngine` inside `MiniRedisServer` | Until the server process stops |
-| Dashboard figures, key listing | React state, a display snapshot of the last response | Until the next fetch or a reload |
-| Console history, command recall | React state | Until the page reloads |
-| Selected section | URL hash (`#dashboard`, `#console`, `#keys`) | In the URL |
+| Keys and values | `StorageEngine` in `MiniRedisServer` (and on disk with persistence) | Until the server stops, or across restarts with persistence |
+| Session | `mr_session` cookie, `HttpOnly`; unreadable by the page | Until logout, expiry (`MINIREDIS_SESSION_TIMEOUT`) or restart |
+| CSRF token | A variable inside the API client | Until reload or logout |
+| Displayed figures, key page, monitoring history | React state | Until the next fetch or reload |
+| Console output and history | React state | Until reload or a different login |
+| Refresh interval | `localStorage` | Until cleared |
+| Selected page | URL hash | In the URL |
 
-Consequences:
-
-- Reloading the page keeps the data, because the server still has it.
-- Restarting the server empties the database for every client.
-- All tabs, browsers and users connected to one server share one database. A `SET` in one tab appears on the other tabs' dashboards within 5 seconds, and in their key browsers on Refresh.
+No passwords, tokens, keys or values are ever written to browser storage.
 
 ## Code layout (`web/`)
 
 ```text
-web/
-├── index.html
-├── package.json            # exact dependency versions; scripts dev/build/test/typecheck
-├── tsconfig.json           # strict TypeScript
-├── vite.config.ts          # dev server fixed to port 5173 (matches the CORS default)
-├── .env.example            # VITE_API_BASE_URL
-├── public/favicon.svg
-└── src/
-    ├── main.tsx            # React entry point
-    ├── App.tsx             # layout, section switching, shared console history
-    ├── styles.css          # theme (CSS variables)
-    ├── api/
-    │   ├── client.ts       # the ONLY module that calls the API; validates responses
-    │   ├── client.test.ts
-    │   └── config.ts       # reads VITE_API_BASE_URL, creates the client
-    ├── hooks/
-    │   ├── useConnection.ts      # health polling
-    │   └── useServerResource.ts  # fetch, reload, polling, stale-response guard
-    ├── lib/
-    │   ├── consoleEntries.ts     # API result -> console line, as the CLI prints it
-    │   ├── format.ts             # bytes/count formatting
-    │   └── format.test.ts
-    └── components/
-        ├── Header.tsx, ConnectionStatus.tsx, Sidebar.tsx, Notice.tsx
-        ├── Dashboard.tsx, StatCard.tsx
-        ├── CLIConsole.tsx, TerminalOutput.tsx
-        └── KeyBrowser.tsx, KeyValueRow.tsx
+web/src/
+├── main.tsx, App.tsx          # entry; session gate, pages, shared console state
+├── styles.css                 # theme (CSS variables)
+├── api/
+│   ├── client.ts              # the ONLY module that calls the API: cookies, CSRF, response validation
+│   ├── client.test.ts
+│   └── config.ts              # VITE_API_BASE_URL
+├── hooks/
+│   ├── useConnection.ts       # health polling
+│   ├── useSession.ts          # login state, follows 401s
+│   └── usePolling.ts          # one request at a time, pause, hidden tab, stale flag
+├── lib/                       # pure functions, unit-tested with node --test
+│   ├── commands.ts            # command list, roles, autocomplete
+│   ├── history.ts             # console history
+│   ├── keys.ts                # filter text -> glob
+│   ├── metrics.ts             # series, rates, window percentiles
+│   ├── chart.ts               # axis rounding
+│   ├── preferences.ts         # refresh interval in localStorage
+│   ├── consoleEntries.ts, format.ts
+│   └── *.test.ts
+└── components/
+    ├── Header, Sidebar, ConnectionStatus, Notice, Freshness, StatCard, LineChart
+    ├── LoginPage
+    ├── Dashboard, CLIConsole + TerminalOutput, KeyBrowser + KeyValueRow
+    └── Monitoring, ServerInfo, Settings
 ```
+
+TypeScript runs in its strictest practical mode (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, no unused locals or parameters). No dependencies were added: charts are plain SVG.
 
 ## Theme
 
@@ -151,23 +205,20 @@ Open <http://localhost:5173>. Without a `web/.env.local`, the GUI uses `http://l
 
 ## Verification performed
 
-The GUI was checked end to end in a browser against the real `MiniRedisServer`, built in Debug with MinGW GCC 16.2 on Windows 11:
+Checked in a browser against the real `MiniRedisServer` (Debug, MinGW GCC 16.2, Windows 11), started with `MINIREDIS_AUTH=on` and `MINIREDIS_PERSISTENCE=on`:
 
-1. `SET username Charan` updated Total Keys and the Key Browser.
-2. `GET` returned the stored value. A value with leading spaces kept them, and an empty value printed an empty line.
-3. `DELETE` returned `1`, then `0`. `EXISTS` and `SIZE` matched.
-4. After a page reload the data was still there.
-5. After a server restart the GUI showed Disconnected, then reconnected by itself to an empty database.
-6. Invalid commands (`FOO bar`, `GET`, `SET onlykey`) showed the engine's exact error messages. With the server down, the console showed a connection error.
-7. A `SET` from a second tab appeared on the first tab's dashboard on the next poll.
-8. **Steps 3–5** (server started with `MINIREDIS_MAX_MEMORY=4kb`): the dashboard showed the 4.00 KiB limit, "98.6% of the limit in use" and "1 expired, 3 evicted", the same figures as `INFO` (`memory_usage_percent:98.6`, `expired_keys:1`, `evicted_keys:3`). In the console, `SET temp hello EX 3` then `TTL temp` printed `3`, and `GET temp` printed `(nil)` after it expired.
+1. The login form appeared. A wrong password showed "Invalid username or password." and the right one opened the Dashboard, with the user and an Admin badge in the header.
+2. Console: `ex` listed `EXISTS`, `EXPIRE` and `EXIT` with their syntax. `se` + Tab gave `SET `. `SET user:1 Alice EX 600`, `SET user:2 Bob` and `INCR visits` succeeded, which shows that the CSRF header reached the server. `GET user:1` printed `Alice`, and ↑ recalled it.
+3. Key Browser with 124 keys: page 1 showed 50 keys; **Next** showed `item:050` onwards; the filter `user` found `user:1` (TTL `9m 1s`) and `user:2` (TTL none). A 600-byte value showed a 200-byte preview, **Show all (600 B)** and its size.
+4. Monitoring under about 8 commands per second: rates, interval P50/P95/P99 and the four charts updated every 5 s; the hover tooltip and **Show data** worked.
+5. Server Info listed the version, build, listeners, the seven healthy components and the configuration, with the admin password shown as `***`.
+6. Settings: the read-only user `viewer` was added. Logged in as `viewer`: the Key Browser had no Delete buttons, Server Info said only administrators see the configuration, the console showed the read-only notice, and `SET x 1` printed `Error: Your role (readonly) does not allow this.`
+7. In the narrow pane the sidebar became a top tab bar and the header wrapped.
 
-Also checked:
+Earlier checks that still apply:
 
-- a 3000-character value (shortened, then expanded);
-- a Unicode value;
-- 1007 keys (the truncation notice);
-- 13 commands typed in quick succession (all ran, in order);
-- the narrow layout;
-- no console errors in a fresh tab;
-- empty `localStorage` and `sessionStorage`.
+- restarting the server shows Disconnected, then reconnects by itself;
+- engine error messages are shown exactly;
+- 13 commands typed in quick succession all ran, in order.
+
+Automated: `npm run typecheck` (strict), `npm test` (49 tests), `npm run build`.

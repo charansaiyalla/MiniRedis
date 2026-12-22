@@ -1,0 +1,94 @@
+# MiniRedis configuration file (example).
+#
+# Use it with:   MiniRedisTcpServer --config miniredis.conf
+#           or:  set MINIREDIS_CONFIG to its path.
+#
+# Precedence, highest first: command line > environment variable > this file
+# > built-in default. Every setting below is shown with its default; delete
+# or comment out what you do not change. `--print-config` shows the value in
+# effect and where it came from. Full reference: docs/configuration.md.
+#
+# Syntax: [section] headers, then "key = value" lines. Lines starting with #
+# or ; are comments (a # later on a line is part of the value). Quote a
+# value to keep leading or trailing spaces: key = "  value  ".
+# An unknown key, an unknown section or a key set twice is an error.
+# A key a program does not use (for example [http] for MiniRedisTcpServer) is
+# reported as a warning and ignored, so one file can serve every program.
+
+[log]
+# debug, info, warning, error or fatal. Reloadable.
+level = info
+# Write records to standard error. Reloadable.
+console = on
+# Also write records to a file, rotated by size (empty = no file). Reloadable.
+# file = logs/miniredis.log
+# max_size = 10mb
+# max_files = 5
+
+[memory]
+# Limit on the engine's estimated memory; least recently used keys are
+# evicted above it. 0 or empty = no limit. Reloadable.
+# max_memory = 256mb
+
+[persistence]
+# Keep the data on disk across restarts (docs/persistence.md).
+enabled = off
+data_dir = data
+# always (no acknowledged write lost), everysec (up to ~1 s on a machine
+# crash) or no (the OS decides when to write).
+fsync = everysec
+snapshot_interval = 300
+aof_rewrite_size = 64mb
+truncate_corrupt = no
+
+[tcp]
+# MiniRedisServer only: serve the line protocol at all.
+# enabled = on
+host = 127.0.0.1
+port = 6380
+# 0 = one worker per hardware thread.
+workers = 0
+max_connections = 1024
+max_line = 64kb
+max_response = 64mb
+# Seconds; 0 = never close idle connections.
+idle_timeout = 0
+
+[resp]
+enabled = on
+# Defaults to tcp.host.
+# host = 127.0.0.1
+port = 6381
+max_request = 8mb
+
+[http]
+# MiniRedisServer only.
+host = 127.0.0.1
+port = 8080
+allowed_origins = http://localhost:5173,http://127.0.0.1:5173
+# Requests per second per client address (0 = no limit).
+rate_limit = 50
+# Send the session cookie over HTTPS only: turn on behind a TLS proxy.
+secure_cookies = off
+
+[metrics]
+# MiniRedisTcpServer and MiniRedisServer (docs/metrics.md).
+enabled = on
+# GET /metrics then needs "Authorization: Bearer <token>" (16+ characters).
+# Prefer the environment variable MINIREDIS_METRICS_TOKEN.
+# token =
+
+[security]
+# MiniRedisTcpServer and MiniRedisServer (docs/security.md).
+# Require a login: AUTH over TCP and RESP, POST /api/login over HTTP.
+auth = off
+# Default: users.db in persistence.data_dir.
+# users_file = data/users.db
+admin_user = admin
+# First start only, to create admin_user. Prefer the environment variable
+# MINIREDIS_ADMIN_PASSWORD; if you put it here, protect this file.
+# admin_password =
+max_failures = 5
+lockout = 60
+# HTTP sessions end after this many idle seconds.
+session_timeout = 1800

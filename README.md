@@ -4,7 +4,7 @@ An educational, Redis-inspired in-memory key-value store written from scratch in
 
 ## Status
 
-The core is complete and tested. The 21 commands below are implemented in an interactive command-line program, covered by automated tests and benchmarked. Keys can expire (**TTL**), an optional **memory limit** evicts least recently used keys, and the storage engine is **thread-safe**. A **TCP server** serves the database to many clients at once over a simple line protocol, with commands executed on a **thread pool**. A **web GUI** reuses the same engine through a small HTTP server: a dashboard, a browser-based CLI console and a key browser. Persistence is **not implemented**. MiniRedis is a learning project, not a Redis replacement, and it is not compatible with Redis clients.
+The core is complete and tested. The 21 commands below are implemented in an interactive command-line program, covered by automated tests and benchmarked. Keys can expire (**TTL**), an optional **memory limit** evicts least recently used keys, and the storage engine is **thread-safe**. A **TCP server** serves the database to many clients at once over a simple line protocol and over **RESP** (a binary-safe Redis protocol subset with a C++ client library), with commands executed on a **thread pool**. A **web GUI** reuses the same engine through a small HTTP server: a dashboard, a browser-based CLI console, a key browser, monitoring charts, server information and settings, with logins and roles. Optional **persistence** (an append-only file with a choice of sync policies, atomic snapshots that compact it, and recovery that detects damaged files) keeps the data across restarts and crashes. MiniRedis is a learning project, not a Redis replacement. Redis clients can connect to the RESP port but only MiniRedis' own commands work.
 
 ## Features
 
@@ -15,11 +15,22 @@ The core is complete and tested. The 21 commands below are implemented in an int
 - Key expiry: `SET key value EX seconds`, `EXPIRE`, `TTL`, `PERSIST`; expired keys are removed lazily, on writes and by a background thread.
 - Optional memory limit (`MINIREDIS_MAX_MEMORY`) with LRU eviction and memory counters in `INFO`.
 - A thread-safe storage engine (one mutex per engine), tested with up to 100 concurrent threads.
-- A TCP server (`MiniRedisTcpServer`) and client (`MiniRedisClient`) using a line protocol (one command per line, length-prefixed responses; not Redis' RESP). One I/O thread handles every connection with `poll`/`WSAPoll`; a bounded `ThreadPool` runs the commands. It supports pipelining, a connection limit, a maximum line length, an optional idle timeout and a graceful shutdown on Ctrl+C/SIGTERM (`MiniRedisServer`, which also serves HTTP, has no signal handling: see the limitations). See [docs/networking.md](docs/networking.md).
+- A TCP server (`MiniRedisTcpServer`) and client (`MiniRedisClient`). Port 6380 speaks a line protocol (one command per line, length-prefixed responses). Port 6381 speaks a RESP2 subset: binary-safe values, typed replies (integers, nulls, arrays) and pipelining, with a C++ client library (`miniredis_client`) that has timeouts and no unsafe retries. See [docs/protocol.md](docs/protocol.md). One I/O thread handles every connection with `poll`/`WSAPoll`; a bounded `ThreadPool` runs the commands. It supports pipelining, a connection limit, a maximum line length and an optional idle timeout. See [docs/networking.md](docs/networking.md).
+- Reliability: both servers shut down gracefully on Ctrl+C, SIGTERM (`docker stop`) or console close. Signal handlers only set a flag, and every thread is joined. `GET /api/health` reports the process, HTTP, database (engine lock actually taken), expiry worker and TCP servers separately. Structured, thread-safe logging goes to standard error (`MINIREDIS_LOG_LEVEL`). See [docs/reliability.md](docs/reliability.md).
+- One configuration system for the CLI and both servers: command-line options, `MINIREDIS_*` environment variables and an INI-style file (`--config`; see `miniredis.conf.example`), with the precedence command line > environment > file > default. Every value is validated at start-up, including port conflicts and writable directories; every problem is reported at once, and each message names the file and line or the flag it came from. `--print-config` shows each value and its source. Logging and the memory limit reload on `SIGHUP`, or when the file is saved (Windows). Logs can go to a size-rotated file, have five levels including `FATAL`, carry thread IDs, and have secrets redacted. See [docs/configuration.md](docs/configuration.md).
+- Optional authentication for both servers (`MINIREDIS_AUTH=on`):
+  - users with Argon2id password hashes (libsodium) and the roles `readonly`, `readwrite` and `admin`, with default deny;
+  - `AUTH`/`WHOAMI`/`LOGOUT` and user commands over TCP and RESP;
+  - HTTP logins with `HttpOnly; SameSite=Strict` session cookies and CSRF tokens;
+  - failed-login lockouts, a per-client HTTP rate limit and hardening headers.
+
+  There is no built-in TLS. See [docs/security.md](docs/security.md).
+- Metrics for commands (counts, errors, latency with P50/P95/P99), the database, connections and bytes, the thread pools, HTTP, logins and persistence. They are served as Prometheus text at `GET /metrics` and as JSON at `GET /api/metrics`, and both are protected when authentication is on. The overhead is measured, not assumed. See [docs/metrics.md](docs/metrics.md).
+- Optional persistence (`MINIREDIS_PERSISTENCE=on`) for the CLI and both servers: every write goes to an append-only file, synced per write (`always`), once a second (`everysec`, the default) or left to the OS (`no`). Snapshots are written to a temporary file and atomically renamed, then the log they cover is deleted. Recovery checks every record's checksum, cuts off a write torn by a crash, and refuses to start on real corruption rather than silently losing data. A failed disk write is never acknowledged as success. See [docs/persistence.md](docs/persistence.md).
 - Clear error messages, after which the session continues normally.
 - Handles LF and CRLF line endings and end of input.
 - Layered design: CLI → Parser → CommandProcessor → StorageEngine.
-- Unit, concurrency, stress and end-to-end tests with no external dependencies.
+- Unit, concurrency, stress, security and end-to-end tests.
 - A separate benchmark harness and documented performance analysis.
 - Optional web GUI (React + TypeScript) and JSON HTTP API (`MiniRedisServer`) on top of the same engine; `MiniRedisServer` also serves TCP clients from the same database. See [Web GUI](#web-gui).
 
@@ -82,7 +93,7 @@ flowchart LR
 
 ## Technology stack
 
-- C++20 and the C++ standard library (the CLI, tests and benchmarks have no third-party dependencies)
+- C++20 and the C++ standard library; libsodium for password hashing and secure random numbers (the one required third-party library)
 - Optional HTTP server: [cpp-httplib](https://github.com/yhirose/cpp-httplib) 0.72.0 and [nlohmann/json](https://github.com/nlohmann/json) 3.12.0 (header-only, MIT, pinned by SHA-256, downloaded only with `-DMINIREDIS_BUILD_SERVER=ON`)
 - Web GUI: React 19, TypeScript 7, Vite 8 (Node.js 22.18 or newer)
 - CMake 3.20+ with CTest
@@ -108,7 +119,7 @@ Details: [docs/project_structure.md](docs/project_structure.md).
 
 ## Prerequisites
 
-A C++20 compiler, CMake 3.20 or newer, Ninja, and Git. On Windows with MSYS2, add `C:\msys64\mingw64\bin` to `PATH`, so the compiler is found and the built programs can load the GCC runtime DLLs. Details and troubleshooting: [docs/build_and_installation.md](docs/build_and_installation.md).
+A C++20 compiler, CMake 3.20 or newer, Ninja, Git and libsodium (MSYS2: `pacman -S mingw-w64-x86_64-libsodium`; Debian/Ubuntu: `apt install libsodium-dev`). On Windows with MSYS2, add `C:\msys64\mingw64\bin` to `PATH`, so the compiler is found and the built programs can load the GCC runtime DLLs. Details and troubleshooting: [docs/build_and_installation.md](docs/build_and_installation.md).
 
 ## Build
 
@@ -127,7 +138,7 @@ This produces a Debug build of the application, the tests and the benchmark. Pas
 .\build\MiniRedis.exe
 ```
 
-To serve the database over TCP instead, start the server and connect with the client from a second terminal (default address `127.0.0.1:6380`):
+To serve the database over TCP instead, start the server and connect with the client from a second terminal (RESP on `127.0.0.1:6381`; `--line` uses the line protocol on `127.0.0.1:6380`):
 
 ```powershell
 .\build\MiniRedisTcpServer.exe
@@ -137,7 +148,13 @@ To serve the database over TCP instead, start the server and connect with the cl
 .\build\MiniRedisClient.exe
 ```
 
-The client accepts the same commands as the CLI; `QUIT` ends only its own session. Settings (`MINIREDIS_TCP_PORT`, `MINIREDIS_TCP_WORKERS`, `MINIREDIS_TCP_MAX_CONNECTIONS` and more) and the protocol are described in [docs/networking.md](docs/networking.md).
+To keep the data across restarts, set `MINIREDIS_PERSISTENCE=on` before starting the CLI or a server (files go to `.\data`; see [docs/persistence.md](docs/persistence.md)):
+
+```powershell
+$env:MINIREDIS_PERSISTENCE = "on"; .\build\MiniRedisTcpServer.exe
+```
+
+The client accepts the same commands as the CLI; `QUIT` ends only its own session. Settings (`MINIREDIS_TCP_PORT`, `MINIREDIS_RESP_PORT`, `MINIREDIS_TCP_WORKERS`, `MINIREDIS_TCP_MAX_CONNECTIONS` and more) and the protocols are described in [docs/networking.md](docs/networking.md) and [docs/protocol.md](docs/protocol.md).
 
 ## Example session
 
@@ -168,25 +185,28 @@ Exiting MiniRedis.
 ctest --test-dir build --output-on-failure
 ```
 
-There are 24 CTest entries covering 340 tests:
-- 211 unit tests across the four modules;
-- 15 service-layer tests (engine front end, concurrent use without a lock, server configuration);
-- 16 concurrency tests (many threads sharing one engine, and the background expiry thread);
-- 18 thread pool tests;
-- 20 line protocol tests (framing, response encoding, connection limiter, TCP configuration);
-- 37 TCP server tests over real loopback sockets (pipelining, fragmentation, limits, QUIT, shutdown, many clients);
+There are 32 CTest entries covering 482 tests:
+- 217 unit tests across the four modules;
+- 15 service-layer tests, 16 concurrency tests and 18 thread pool tests;
+- 20 line protocol, 37 TCP server, 22 RESP codec and 22 RESP server tests (real loopback sockets for the servers);
+- 12 logger, 14 configuration, 20 security and 7 metrics tests;
+- 16 lifecycle and 23 persistence tests, which also run the real executables, kill them and restart them;
 - 9 stress tests;
 - 14 end-to-end scenarios that run the real executable.
 
-With `-DMINIREDIS_BUILD_SERVER=ON`, a 25th entry adds 16 HTTP API tests against a real in-process server (356 tests). The web GUI has 22 more (`npm test` in `web/`). All C++ tests pass in Debug, Release and a Release build with strict warnings as errors. ThreadSanitizer is not available in this toolchain and was not run. See [docs/testing.md](docs/testing.md).
+With `-DMINIREDIS_BUILD_SERVER=ON`, the HTTP API (19) and HTTP security (14) entries and two server-only lifecycle and persistence tests are added: 517 tests in 34 entries. The web GUI has 49 more (`npm test` in `web/`). All C++ tests pass in Debug, Release, a Release build with strict warnings as errors, an UndefinedBehaviorSanitizer build and a build with the standard library debug checks. ThreadSanitizer and AddressSanitizer are not available in this toolchain and were not run. See [docs/testing.md](docs/testing.md).
 
 ## Web GUI
 
 A browser front end for the same engine. `MiniRedisServer` runs the engine behind a JSON HTTP API; the React app calls it. Every value shown comes from the server, and the browser keeps no copy of the database.
 
-- **Dashboard:** total keys, stored data and process memory, an estimated memory figure that is labelled as an estimate, the memory limit and how much of it is used, and the number of keys with a TTL, expired and evicted.
-- **CLI Console:** a `miniredis>` prompt whose commands run on the real engine, with the CLI's exact output and errors.
-- **Key Browser:** stored entries sorted by key, with empty and long values handled.
+- **Dashboard:** keys, memory (estimates labelled as such), the memory limit, TTL, expiry and eviction counts, commands executed, P99 latency, connections and persistence health.
+- **CLI Console:** a `miniredis>` prompt on the real engine, with the CLI's exact output, command autocomplete and usage hints, history, and copy buttons.
+- **Key Browser:** server-side pages with a glob or substring filter, value previews, sizes and TTLs, and delete.
+- **Monitoring:** commands per second, interval latency P50/P95/P99, network and thread-pool figures, and charts.
+- **Server Info:** version, build, listeners, component health and, for administrators, the effective configuration.
+- **Settings:** refresh interval and pause, password change, and user management for administrators.
+- With authentication on: a login page, an `HttpOnly` session cookie plus a CSRF token held in memory, and a UI that follows the user's role. Live pages never overlap requests, pause on request or while hidden, and flag stale data.
 
 ```powershell
 # Terminal 1: build and start the API server (http://127.0.0.1:8080)
@@ -200,7 +220,7 @@ npm ci
 npm run dev
 ```
 
-The server has **no authentication**: anyone who can reach it can read and change all data, and all clients share one database that is lost when the server stops. Run it on your own machine, or deploy it as a demo with throwaway data only.
+Authentication is **off by default**: anyone who can reach the server can then read and change all data. All clients share one database, which is lost when the server stops unless persistence is on. Before exposing it, turn on authentication (`MINIREDIS_AUTH=on`, with `MINIREDIS_ADMIN_PASSWORD` for the first start) and put TLS in front of it ([docs/security.md](docs/security.md)).
 
 Details:
 - [docs/web_gui.md](docs/web_gui.md): the GUI;
@@ -225,7 +245,8 @@ Options:
 Three more programs (no options):
 - `miniredis_concurrency_bench`: the cost of the engine's lock, and multithreaded throughput ([docs/benchmark_results/step3_5.md](docs/benchmark_results/step3_5.md));
 - `miniredis_threadpool_bench`: task overhead, scaling with workers, queue pressure;
-- `miniredis_tcp_bench`: connection set-up, latency percentiles, throughput with more clients and workers, saturation ([docs/benchmark_results/thread_pool_and_tcp.md](docs/benchmark_results/thread_pool_and_tcp.md)).
+- `miniredis_tcp_bench`: connection set-up, latency percentiles, throughput with more clients and workers, saturation ([docs/benchmark_results/thread_pool_and_tcp.md](docs/benchmark_results/thread_pool_and_tcp.md));
+- `miniredis_persistence_bench`: the cost of each AOF sync policy, snapshot and recovery time ([docs/benchmark_results/persistence.md](docs/benchmark_results/persistence.md)).
 
 ## Performance highlights
 
@@ -249,16 +270,16 @@ The project uses a layered design with constructor injection from a single compo
 - errors returned as values rather than thrown;
 - a thread-safe engine with one mutex: every public `StorageEngine` method locks it, so compound operations (INCR, MSET, MGET, eviction) are atomic. Simple and verifiable, at the cost of no parallelism;
 - for TCP, one I/O thread with non-blocking sockets plus a bounded thread pool, instead of a thread per connection: idle clients cost no thread, and each connection has at most one batch of commands running, so its responses stay in order;
-- volatile by design: no persistence.
+- persistence through the engine's journal hook: each write operation's changes are recorded as one AOF record under the engine lock, so the log order is the order of effect; a write gate in the processor refuses writes after a disk failure and, with `always`, holds each reply until its record is synced.
 
 Reasons and trade-offs: [docs/design_decisions.md](docs/design_decisions.md).
 
 ## Limitations
 
 MiniRedis does not have:
-- persistence (data is lost on exit, or when the HTTP server stops);
-- Redis protocol (RESP) support: the HTTP API is a simple JSON API and the TCP protocol is a simple line protocol, so Redis clients cannot connect;
-- authentication, TLS or per-user databases: everyone who can reach the HTTP or TCP port shares one database and can run `CLEAR` (both listen on 127.0.0.1 by default);
+- persistence unless enabled (it is off by default); snapshots copy the data in memory first, so they briefly need about twice the memory, and there is no replication;
+- Only a RESP2 subset: no inline commands, no RESP3, and only MiniRedis' own commands, so most Redis tools are of limited use;
+- built-in TLS or per-user databases: authentication and roles are optional and off by default, all users share one database, and encryption needs a proxy (the servers listen on 127.0.0.1 by default);
 - parallel command execution: the engine has one lock, so threads take turns;
 - TCP scaling beyond about a thousand connections: `poll()` scans every connection on each wake-up, and one I/O thread does all socket work;
 - eviction policies other than LRU, or a limit on real (OS-reported) memory: the limit applies to an estimate;
@@ -268,7 +289,7 @@ Keys typed at the prompt cannot contain spaces. See [docs/limitations_and_future
 
 ## Future scope
 
-Possible next steps, none of them implemented: persistence (snapshots or an append-only file), logging, authentication and TLS, Redis protocol (RESP) support, `epoll`/IOCP for the TCP server, and finer-grained locking. Details: [docs/limitations_and_future_scope.md](docs/limitations_and_future_scope.md#future-scope).
+Possible next steps, none of them implemented: copy-on-write snapshots, replication, built-in TLS, per-user databases, `epoll`/IOCP for the TCP server, and finer-grained locking. Details: [docs/limitations_and_future_scope.md](docs/limitations_and_future_scope.md#future-scope).
 
 ## Documentation
 
@@ -278,9 +299,13 @@ Possible next steps, none of them implemented: persistence (snapshots or an appe
 | [Architecture](docs/architecture.md) | Layers, command flow, diagrams |
 | [Modules](docs/modules.md) | API and behaviour of each module |
 | [Commands](docs/commands.md) | Command reference with exact output |
-| [Web GUI](docs/web_gui.md) | Dashboard, console and key browser; how the GUI uses the engine |
+| [Web GUI](docs/web_gui.md) | The six pages, login and roles, live updates, where state lives |
 | [HTTP API](docs/api.md) | Endpoints, JSON formats, errors, CORS, configuration |
 | [Thread pool and TCP networking](docs/networking.md) | Line protocol, TCP server design, client, configuration, limits |
+| [Security](docs/security.md) | Authentication, roles, users, sessions, CSRF, throttling, hardening, TLS |
+| [Metrics](docs/metrics.md) | `/metrics` (Prometheus) and `/api/metrics`, metric reference, percentiles, measured overhead |
+| [Configuration and logging](docs/configuration.md) | Settings, configuration file, precedence, validation, reload, log files and rotation |
+| [Persistence](docs/persistence.md) | Append-only file, sync policies and durability, snapshots, recovery, configuration |
 | [Deployment](docs/deployment.md) | Vercel (frontend), Render with Docker (backend), security notes |
 | [Build and installation](docs/build_and_installation.md) | Setup, build options, troubleshooting |
 | [Testing](docs/testing.md) | Test suite and how to run it |

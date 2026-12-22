@@ -8,6 +8,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -16,6 +17,9 @@
 #include <vector>
 
 namespace miniredis::storage {
+
+// Redis-style glob: * any characters, ? one character, \ escapes the next.
+[[nodiscard]] bool globMatch(std::string_view pattern, std::string_view text);
 
 // Why an integer update (incrementBy) was refused. The stored value is
 // unchanged in both cases.
@@ -39,6 +43,42 @@ enum class TtlStatus {
 struct TtlInfo {
     TtlStatus status = TtlStatus::Missing;
     std::chrono::steady_clock::duration remaining{};
+};
+
+// One change to the stored data, as recorded for persistence (see
+// StorageEngine::setJournal). A write operation produces a group of them:
+// MSET one Set per pair, any write a Delete per key it evicted.
+//
+//   Set      key = value with `version`; `ttl` is the time left (nullopt:
+//            no expiry). Also produced by INCR/DECR, which keep the expiry.
+//   Delete   key removed by DELETE or evicted under the memory limit.
+//   Clear    every key removed.
+//   Expire   key's expiry set to `ttl` from now.
+//   Persist  key's expiry removed.
+//
+// Keys removed because they expired are not recorded: a key's expiry is
+// recorded with it, so it expires again on replay.
+struct Mutation {
+    enum class Kind : std::uint8_t { Set = 1, Delete = 2, Clear = 3, Expire = 4, Persist = 5 };
+    Kind kind = Kind::Set;
+    std::string key;
+    std::string value;
+    std::uint64_t version = 0;
+    std::optional<std::chrono::milliseconds> ttl;
+};
+
+// Receives the mutations of one write operation, in order. Called with the
+// engine's lock held, so groups arrive in exactly the order the operations
+// took effect. Must not call back into the engine, and should not throw
+// (an exception is caught and ignored).
+using Journal = std::function<void(std::vector<Mutation>& group)>;
+
+// An entry as stored, for snapshots and restore.
+struct SnapshotEntry {
+    std::string key;
+    std::string value;
+    std::uint64_t version = 0;
+    std::optional<std::chrono::milliseconds> ttl; // time left; nullopt: no expiry
 };
 
 // Thrown by a write that cannot fit within the memory limit even after every
@@ -237,6 +277,27 @@ public:
     // neither observe later changes through them nor modify the store.
     [[nodiscard]] std::vector<std::pair<std::string, std::string>> entries() const;
 
+    // One page of keys in byte order, for browsing a large store: the live
+    // keys greater than `after` that match the glob `pattern` (* any
+    // characters, ? one character, \ escapes; empty = all), at most `limit`
+    // of them. Values are cut to `valueLimit` bytes (on a UTF-8 character
+    // boundary). One pass under the lock: O(keys x log limit), and only the
+    // returned values are copied. Reads do not change the LRU order.
+    struct ScanEntry {
+        std::string key;
+        std::string value;            // at most valueLimit bytes
+        std::size_t valueBytes = 0;   // the full size
+        std::optional<std::chrono::milliseconds> ttl; // remaining, if the key expires
+    };
+    struct ScanPage {
+        std::size_t total = 0;   // live keys in the store
+        std::size_t matched = 0; // live keys matching the pattern (whole store)
+        bool more = false;       // more matching keys after the last entry
+        std::vector<ScanEntry> entries;
+    };
+    [[nodiscard]] ScanPage scan(std::string_view after, std::string_view pattern, std::size_t limit,
+                                std::size_t valueLimit) const;
+
     // Sets the memory limit in bytes of estimated usage (see memoryUsage),
     // or removes it with std::nullopt. Lowering the limit below the current
     // usage removes expired keys and then evicts least recently used keys
@@ -273,6 +334,42 @@ public:
         std::optional<std::size_t> maxMemoryBytes; // the limit, if any
     };
     [[nodiscard]] Stats stats() const;
+
+    // Health probe: tries to take the engine's lock for at most `timeout`
+    // (retrying try_lock, so a stuck lock cannot block the caller) and
+    // returns the number of stored entries, or nullopt if the lock could not
+    // be taken in time. Does not touch expiry or recency.
+    [[nodiscard]] std::optional<std::size_t> tryProbe(std::chrono::milliseconds timeout) const;
+
+    // --- Persistence support ------------------------------------------------
+    //
+    // Installs (or, with an empty function, removes) the journal that
+    // receives every write's mutations. Not copied or moved with the data.
+    void setJournal(Journal journal);
+
+    // A consistent copy of every live entry, least recently used first, and
+    // the version counter, taken under one lock. `atomically` (may be empty)
+    // runs while that lock is held, so nothing can change between it and the
+    // copy: the persistence layer rotates its log there.
+    struct Snapshot {
+        std::vector<SnapshotEntry> entries;
+        std::uint64_t lastVersion = 0;
+    };
+    [[nodiscard]] Snapshot snapshot(const std::function<void()>& atomically = {}) const;
+
+    // Recovery: re-applies a recorded mutation exactly (a Set keeps its
+    // version and becomes the most recently used key). A Set or Expire whose
+    // ttl is not positive removes the key instead (it expired while the
+    // server was down). Not journaled; not subject to the memory limit.
+    // Returns false for a mutation that found nothing to change.
+    bool applyMutation(const Mutation& mutation);
+    // Raises the version counter to at least `version` (from a snapshot).
+    void restoreLastVersion(std::uint64_t version);
+    // Shrinks the hash table's bucket array to what the current keys need
+    // (it otherwise never shrinks, and counts toward the memory limit).
+    // Recovery calls it after replaying without a limit. Keeps every
+    // element in place.
+    void shrinkIndex();
 
     // Checks every internal invariant: the recency list and the expiry index
     // hold exactly the stored keys, and the running memory totals equal a
@@ -382,6 +479,17 @@ private:
     std::uint64_t evictedKeys_ = 0;
     std::optional<std::size_t> maxMemory_;
     std::uint64_t lastVersion_ = 0; // 0 = nothing written yet
+
+    // --- journal
+    // The current operation's mutations, flushed to journal_ once it ends
+    // (by JournalScope, on success and on failure alike, so evictions that
+    // did happen are recorded). Empty unless journal_ is set.
+    Journal journal_;
+    mutable std::vector<Mutation> journalBuffer_;
+    friend class JournalScope;
+    void record(Mutation mutation) const;
+    void recordSet(Map::iterator it, TimePoint now) const;
+    void flushJournal() const noexcept;
 };
 
 } // namespace miniredis::storage

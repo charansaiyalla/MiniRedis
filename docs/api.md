@@ -1,15 +1,15 @@
 # HTTP API reference
 
-`MiniRedisServer` puts the MiniRedis engine behind a small JSON-over-HTTP API, used by the [web GUI](web_gui.md). It is not the Redis protocol (RESP): Redis clients and `redis-cli` cannot talk to it. The same process also serves the same database over TCP, with a line protocol ([networking.md](networking.md)); a key written through one is immediately visible through the other.
+`MiniRedisServer` puts the MiniRedis engine behind a small JSON-over-HTTP API, used by the [web GUI](web_gui.md). The same process also serves the same database over TCP, with a line protocol ([networking.md](networking.md)) and RESP ([protocol.md](protocol.md)); a key written through one is immediately visible through the others.
 
 - Base URL (local default): `http://127.0.0.1:8080`
 - Request and response bodies are UTF-8 JSON (`Content-Type: application/json`).
 - Every response, errors included, has a JSON body.
-- There is **no authentication**. Anyone who can reach the server can read and change all data. See [Security](#security).
+- Authentication is **off by default**: anyone who can reach the server can then read and change all data. With `MINIREDIS_AUTH=on`, every route except `/api/health`, `/api/session`, `/api/login` and `/api/logout` needs a session cookie, and writes also need a CSRF token. See [Security endpoints](#security-endpoints) and [security.md](security.md).
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /api/health` | Is the server running? |
+| `GET /api/health` | Health of each component (process, HTTP, database, expiry, TCP servers) |
 | `POST /api/command` | Run one MiniRedis command |
 | `GET /api/keys` | List stored entries, sorted by key |
 | `GET /api/stats` | Key count and memory figures |
@@ -21,6 +21,7 @@
 ```text
 HTTP request -> HttpServer -> MiniRedisService -> Parser -> CommandProcessor -> StorageEngine
 TCP line     -> TcpServer -> ThreadPool worker -> MiniRedisService -> ...   (same service, same engine)
+TCP RESP     -> TcpServer -> ThreadPool worker -> MiniRedisService -> ...   (same service, same engine)
 ```
 
 So the syntax, the results and every error message are identical to the native CLI, including `SET ... EX`, `EXPIRE`, `TTL`, `PERSIST` and the out-of-memory error. [commands.md](commands.md) describes the commands.
@@ -29,11 +30,26 @@ Requests from HTTP and TCP clients may run at the same time. Each command is ato
 
 ## GET /api/health
 
-Response `200`:
+Response `200` when the overall status is `ok` or `degraded`, `503` when it is `down`:
 
 ```json
-{"service":"MiniRedis","status":"ok"}
+{
+  "status": "ok",
+  "service": "MiniRedis",
+  "uptimeSeconds": 42,
+  "components": [
+    {"name": "process",  "status": "ok", "detail": "running; 8 MiB resident"},
+    {"name": "http",     "status": "ok", "detail": "serving requests"},
+    {"name": "database", "status": "ok", "detail": "0 entries; lock acquired in 0 ms"},
+    {"name": "expiry",   "status": "ok", "detail": "14 sweeps, 0 failed; last 79 ms ago"},
+    {"name": "persistence", "status": "ok", "detail": "aof segment 3, fsync everysec, 1840 bytes since last snapshot"},
+    {"name": "tcp",      "status": "ok", "detail": "port 6380; 0/1024 connections; 0/1024 queued batches; 16 workers"},
+    {"name": "resp",     "status": "ok", "detail": "port 6381; 0/1024 connections; 0/1024 queued batches; 16 workers"}
+  ]
+}
 ```
+
+`status` is the worst component status. The database component takes the engine's lock (with a 500 ms limit) instead of assuming that a running process means a working database. `tcp` and `resp` appear only when those servers are enabled. `persistence` appears only when persistence is on. It is `down` when a disk failure has made the server refuse write commands, and `degraded` when the last snapshot failed (the append-only file still holds every change; [persistence.md](persistence.md#8-operation)). What each state means: [reliability.md](reliability.md#4-health-checks). The fields `status` and `service` are unchanged from earlier versions.
 
 ## POST /api/command
 
@@ -88,25 +104,58 @@ Line breaks are rejected because one request is one CLI line. The CLI can never 
 
 ## GET /api/keys
 
-Returns stored entries, sorted by key (byte order), with their values:
+Returns one page of stored entries, sorted by key (byte order). With authentication on, any role may call it.
+
+| Query parameter | Meaning | Default |
+| --- | --- | --- |
+| `after` | Only keys greater than this one: the `nextCursor` of the previous page | from the first key |
+| `match` | Glob filter: `*` any characters, `?` one character, `\` escapes the next (at most 256 bytes) | all keys |
+| `limit` | Entries per page, 1 to the server's listing limit (1000) | 1000 |
+| `valueLimit` | Cut each value to this many bytes, on a UTF-8 character boundary (1 to 1 MiB) | whole values |
 
 ```json
+GET /api/keys?match=user:*&limit=2&valueLimit=64
 {
   "entries": [
-    {"key": "city", "value": "Hyderabad"},
-    {"key": "empty", "value": ""},
-    {"key": "username", "value": "Charan"}
+    {"key": "user:1", "value": "Alice", "valueBytes": 5, "valueTruncated": false, "ttlMs": 541000},
+    {"key": "user:2", "value": "Bob", "valueBytes": 3, "valueTruncated": false, "ttlMs": null}
   ],
-  "limit": 1000,
-  "returned": 3,
-  "total": 3,
-  "truncated": false
+  "limit": 2,
+  "matched": 3,
+  "nextCursor": "user:2",
+  "returned": 2,
+  "total": 124,
+  "truncated": true
 }
 ```
 
-- `total` is the number of keys in the store. `returned` is the number of entries in this response.
-- At most `limit` (1000) entries are returned: the first ones in key order. If there are more keys, `truncated` is `true`. Other keys can still be read with `GET key`.
-- The listing is a copy taken under the lock, so it is consistent at one moment in time.
+- `total` counts all keys in the store, and `matched` the keys matching `match`. `returned` is the number of entries in this response.
+- `truncated` is `true` when more matching keys follow. `nextCursor` (otherwise `null`) is the `after` for the next page. Pages are stateless: the server keeps no cursor, and keys added or removed between requests are simply seen or not seen, never repeated.
+- `valueBytes` is the full size of the value. `valueTruncated` says it was cut to `valueLimit`. `ttlMs` is the remaining time to live, or `null`.
+- A page is built in one pass under the engine's lock, so it is consistent at one moment. It costs O(keys × log limit) time, and only the returned values are copied. Listing does not change the LRU order.
+- Without parameters the answer is the first 1000 keys with whole values, as before; the added fields do not break older clients.
+- A bad parameter answers `400`, for example `Query parameter 'limit' must be a number from 1 to 1000.`
+
+## GET /api/info
+
+What the server is and how it is set up, for the GUI's Server Info page. Any role may call it.
+
+```json
+{
+  "service": "MiniRedis", "version": "1.0.0", "status": "ok",
+  "compiler": "GCC 16.2.0", "platform": "Windows", "buildType": "Release",
+  "uptimeSeconds": 190, "commands": 21,
+  "components": [{"name": "database", "status": "ok", "detail": "124 entries; lock acquired in 0 ms"}],
+  "http": {"host": "127.0.0.1", "port": 8080, "rateLimitPerSecond": 50, "secureCookies": false,
+           "allowedOrigins": ["http://localhost:5173"]},
+  "listeners": ["line protocol 127.0.0.1:6380", "RESP 127.0.0.1:6379"],
+  "authEnabled": true, "metricsEnabled": true, "persistenceEnabled": true,
+  "configuration": [{"key": "tcp.port", "value": "6380", "source": "default",
+                     "description": "...", "reloadable": false}]
+}
+```
+
+`configuration` lists every setting the server uses, with secrets shown as `***`. It is `null` unless the caller is an administrator, or authentication is off.
 
 ## GET /api/stats
 
@@ -128,6 +177,25 @@ Response from a server started with `MINIREDIS_MAX_MEMORY=4kb`, holding 27 keys,
 | `processMemoryBytes` | OS reported | Memory of the whole server process: working set on Windows, VmRSS on Linux. `null` where unavailable |
 
 All engine figures come from one `StorageEngine::stats()` call, so they describe the same moment.
+
+The `persistence` object is `{"enabled": false}` unless persistence is on. With persistence on, it looks like this:
+
+```json
+"persistence": {"enabled":true,"healthy":true,"failure":"","fsync":"everysec","aofSegment":3,
+  "aofBytesSinceSnapshot":1840,"lastSequence":52,"writtenSequence":52,"syncedSequence":50,
+  "lastSyncUnixMs":1766400000000,"lastSnapshotUnixMs":1766399990000,"lastSnapshotBytes":4210,
+  "lastSnapshotMs":3,"snapshots":2,"snapshotFailures":0,"recoveredKeys":27,"recoveryMs":4}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `lastSequence` | Number of the last write record appended |
+| `writtenSequence` | Last record handed to the operating system: it survives a crash of the process |
+| `syncedSequence` | Last record forced to disk: it survives a power cut. `0` with `fsync` `no` |
+| `lastSyncUnixMs`, `lastSnapshotUnixMs` | Times in Unix milliseconds, or `null` |
+| `healthy`, `failure` | `false` and the reason after a disk failure; write commands are then refused |
+
+The difference between these sequence numbers shows how far durability lags behind the acknowledged writes. See [persistence.md](persistence.md#3-durability-what-an-acknowledgement-means).
 
 `estimatedMemoryBytes` is computed by the engine as a running total. It counts:
 
@@ -164,13 +232,51 @@ Browsers only allow a page to read API responses if the server allows the page's
 | `MINIREDIS_ALLOWED_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated browser origins, without a trailing slash |
 | `MINIREDIS_MAX_MEMORY` | unset (no limit) | Memory limit for the engine's estimated usage: bytes, or a number with `kb`, `mb` or `gb` (1024-based). `0` or empty means no limit. Over the limit, least recently used keys are evicted |
 
+Persistence is configured with `MINIREDIS_PERSISTENCE`, `MINIREDIS_DATA_DIR`, `MINIREDIS_AOF_FSYNC`, `MINIREDIS_SNAPSHOT_INTERVAL`, `MINIREDIS_AOF_REWRITE_SIZE` and `MINIREDIS_AOF_TRUNCATE_CORRUPT` ([persistence.md](persistence.md#7-configuration)). With persistence on, the stored data is recovered before the server listens. A recovery that finds a corrupt file, or data larger than the memory limit, stops the start-up with a message.
+
 An invalid `PORT`, an empty `MINIREDIS_HOST` or an invalid `MINIREDIS_MAX_MEMORY` stops the server at startup with a message. The server prints the limit in use at startup (`Memory limit: 4096 bytes (estimated usage, LRU eviction)`).
 
-The TCP server inside `MiniRedisServer` is configured with the `MINIREDIS_TCP_*` variables ([networking.md](networking.md#3-configuration)). By default it listens on `127.0.0.1:6380`, even when `MINIREDIS_HOST` is `0.0.0.0`. `MINIREDIS_TCP_ENABLED=0` turns it off. An invalid TCP setting, or a TCP port that cannot be bound, also stops the server at startup. Stopping the TCP server never stops the HTTP API.
+The TCP server inside `MiniRedisServer` is configured with the `MINIREDIS_TCP_*` variables ([networking.md](networking.md#3-configuration)). By default it listens on `127.0.0.1:6380`, even when `MINIREDIS_HOST` is `0.0.0.0`. `MINIREDIS_TCP_ENABLED=0` turns it off. The RESP server listens on `127.0.0.1:6381` (`MINIREDIS_RESP_*`, [protocol.md](protocol.md#5-configuration)); `MINIREDIS_RESP_ENABLED=0` turns it off. An invalid TCP or RESP setting, or a port that cannot be bound, also stops the server at startup. Stopping a TCP server never stops the HTTP API.
+
+## Metrics endpoints
+
+| Endpoint | Answer |
+|---|---|
+| `GET /metrics` | All metrics in the Prometheus text format (`text/plain; version=0.0.4`) |
+| `GET /api/metrics` | The same as JSON, with each histogram summarised as count, average, minimum, maximum, P50, P95 and P99 in microseconds; `commandLatency` holds the overall command latency |
+
+With authentication on, both need a session; `/metrics` can instead require a bearer token (`MINIREDIS_METRICS_TOKEN`). Both answer `404` when `MINIREDIS_METRICS=off`. The formats, every metric and the access rules are in [metrics.md](metrics.md).
+
+## Security endpoints
+
+Present in every build. With authentication off, `/api/session` reports `authEnabled: false` and the other endpoints answer 400 `Authentication is not enabled on this server.`
+
+| Method and path | Who | Body | Success |
+| --- | --- | --- | --- |
+| `GET /api/session` | anyone | none | `{"authEnabled", "authenticated", "username", "role", "csrfToken"}` |
+| `POST /api/login` | anyone | `{"username", "password"}` | 200, the same object, and the `mr_session` cookie (`HttpOnly; SameSite=Strict`) |
+| `POST /api/logout` | anyone | none | 200; the session ends and the cookie is cleared |
+| `GET /api/users` | admin | none | `{"users": [{"username", "role"}]}` (no hashes) |
+| `POST /api/users` | admin | `{"username", "password", "role"}` | 201 `{"username", "role"}` |
+| `PUT /api/users/<name>` | admin; or the user, for their own password | `{"role"?, "password"?}` | 200 `{"username", "role"}` |
+| `DELETE /api/users/<name>` | admin | none | 200; that user's sessions end |
+
+Rules for every other route when authentication is on:
+- Send the cookie: with `fetch(url, {credentials: "include"})` from the GUI, or `curl -b`.
+- `POST`, `PUT` and `DELETE` also need `X-CSRF-Token: <csrfToken>`, taken from the login or session answer.
+- The required role follows the command: `GET /api/keys`, `GET /api/stats` and read commands need any role. Write commands need `readwrite`; `CLEAR`, `FLUSHDB` and `/api/users` need `admin` ([security.md](security.md#3-users-and-roles)).
+
+| Status | Meaning |
+| --- | --- |
+| 401 | Not logged in, or the session expired |
+| 403 | Wrong or missing CSRF token, role too low, or a write from an origin not in `MINIREDIS_ALLOWED_ORIGINS` |
+| 429 | Too many requests (`MINIREDIS_HTTP_RATE_LIMIT`, default 50 per second per client), or too many failed logins; `Retry-After` says when to retry |
+
+Every response carries hardening headers (`X-Content-Type-Options`, `X-Frame-Options`, `Content-Security-Policy`, `Referrer-Policy`, `Cache-Control: no-store`). There is no TLS: serve the API through HTTPS (a proxy, or Render) and set `MINIREDIS_SECURE_COOKIES=on`. With authentication off, on a public URL, **anyone can read every value and run `CLEAR`**; see [deployment.md](deployment.md#security-of-a-public-deployment).
 
 ## Security
 
-The API has no authentication, authorization, rate limiting or TLS of its own. On a public URL, **anyone can read every value and run `CLEAR`**. All visitors share one database. Do not store anything private. [deployment.md](deployment.md#security-of-a-public-deployment) has the details.
+The API is protected by optional authentication, roles, CSRF tokens, an origin check on writes, rate limiting and hardening headers, as described above and in [security.md](security.md). It has no TLS of its own.
 
 ## Try it with curl
 

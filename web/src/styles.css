@@ -616,6 +616,426 @@ button {
   font-variant-numeric: tabular-nums;
 }
 
+/* --- Shared controls ---------------------------------------------------------- */
+
+.button--small {
+  padding: 4px 10px;
+  font-size: 0.82rem;
+}
+
+.button--danger {
+  color: var(--error);
+}
+
+.button--danger:hover:not(:disabled) {
+  border-color: var(--error);
+}
+
+.input {
+  padding: 7px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  min-width: 0;
+}
+
+.input:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.input--compact {
+  padding: 3px 6px;
+  font-size: 0.85rem;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.field--inline {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.field__label {
+  color: var(--text-secondary);
+  font-size: 0.85rem;
+  font-weight: 550;
+}
+
+.checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+}
+
+.checkbox input {
+  accent-color: var(--accent);
+}
+
+.form-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.form-error {
+  color: var(--error);
+  font-size: 0.88rem;
+}
+
+.form-ok {
+  color: var(--success);
+  font-size: 0.88rem;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.splash {
+  padding: 40px;
+  text-align: center;
+}
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+}
+
+.two-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.two-columns > .card,
+.settings {
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.table-scroll {
+  overflow-x: auto;
+}
+
+.stat-grid--stale,
+.table-card--stale {
+  opacity: 0.6;
+}
+
+/* --- Header user, roles, freshness -------------------------------------------- */
+
+.header__user {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.header__username {
+  font-weight: 600;
+}
+
+.role {
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.role--admin {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.freshness {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.freshness__badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+}
+
+.freshness__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--success);
+}
+
+.freshness__badge--paused .freshness__dot {
+  background: var(--muted);
+}
+
+.freshness__badge--stale {
+  color: var(--error);
+}
+
+.freshness__badge--stale .freshness__dot {
+  background: var(--error);
+}
+
+.freshness__time {
+  color: var(--muted);
+}
+
+/* --- Login ---------------------------------------------------------------------- */
+
+.login {
+  min-height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.login__card {
+  width: min(380px, 100%);
+  padding: 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* --- Console extras ------------------------------------------------------------ */
+
+.terminal__entry {
+  position: relative;
+}
+
+.terminal__copy {
+  position: absolute;
+  top: 0;
+  right: 0;
+  padding: 1px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.75rem;
+  cursor: pointer;
+  opacity: 0;
+}
+
+.terminal__entry:hover .terminal__copy,
+.terminal__copy:focus-visible {
+  opacity: 1;
+}
+
+.terminal__hint {
+  padding: 6px 18px 10px;
+  color: var(--muted);
+  font-size: 0.85rem;
+  border-top: 1px solid var(--border);
+}
+
+.completions {
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+  border-top: 1px solid var(--border);
+  background: var(--card);
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.completions__item {
+  width: 100%;
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+
+.completions__item code {
+  color: var(--accent);
+}
+
+.completions__item--selected,
+.completions__item:hover {
+  background: var(--surface);
+}
+
+/* --- Key browser extras ---------------------------------------------------------- */
+
+.kv__num {
+  width: 100px;
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.kv__actions {
+  width: 90px;
+  text-align: right;
+}
+
+/* --- Monitoring and server info ------------------------------------------------- */
+
+.chart-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.chart {
+  margin: 0;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chart__title {
+  display: flex;
+  justify-content: space-between;
+  font-weight: 600;
+  font-size: 0.92rem;
+}
+
+.chart__current {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.chart__empty {
+  padding: 40px 0;
+  text-align: center;
+}
+
+.chart__plot {
+  position: relative;
+}
+
+.chart__plot svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.chart__grid {
+  stroke: var(--border);
+  stroke-width: 1;
+}
+
+.chart__axis {
+  fill: var(--muted);
+  font-size: 11px;
+  font-family: var(--sans);
+}
+
+.chart__line {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.chart__crosshair {
+  stroke: var(--muted);
+  stroke-width: 1;
+}
+
+.chart__dot {
+  fill: var(--accent);
+  stroke: var(--card);
+  stroke-width: 2;
+}
+
+.chart__hit {
+  fill: transparent;
+  cursor: crosshair;
+}
+
+.chart__tooltip {
+  position: absolute;
+  top: 4px;
+  transform: translateX(-50%);
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  font-size: 0.8rem;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.chart__table table {
+  margin-top: 8px;
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 16px;
+  margin: 0;
+}
+
+.facts dt {
+  color: var(--muted);
+}
+
+.facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.health {
+  font-weight: 600;
+}
+
+.health--ok {
+  color: var(--success);
+}
+
+.health--degraded {
+  color: var(--accent);
+}
+
+.health--down {
+  color: var(--error);
+}
+
 /* --- Small screens ------------------------------------------------------------- */
 
 @media (max-width: 760px) {
@@ -640,6 +1060,17 @@ button {
 
   .sidebar ul {
     flex-direction: row;
+    overflow-x: auto;
+  }
+
+  .header__status {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .two-columns,
+  .chart-grid {
+    grid-template-columns: 1fr;
   }
 
   .sidebar__item {

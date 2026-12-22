@@ -41,9 +41,15 @@ add_library(
     miniredis_core STATIC
     src/cli/CLI.cpp
     src/concurrency/ThreadPool.cpp
+    src/log/Logger.cpp
     src/parser/CommandTable.cpp
+    src/persistence/FileIo.cpp
+    src/persistence/Format.cpp
+    src/persistence/PersistenceManager.cpp
+    src/metrics/Metrics.cpp
     src/parser/Parser.cpp
     src/processor/CommandProcessor.cpp
+    src/processor/Reply.cpp
     src/storage/ExpiryWorker.cpp
     src/storage/MemoryLimit.cpp
     src/storage/StorageEngine.cpp
@@ -65,7 +71,7 @@ add_executable(
     src/main.cpp
 )
 
-target_link_libraries(MiniRedis PRIVATE miniredis_core miniredis_warnings)
+target_link_libraries(MiniRedis PRIVATE miniredis_config miniredis_warnings)
 
 # ---------------------------------------------------------------------------
 # Service layer (always built; no third-party dependencies)
@@ -74,9 +80,11 @@ target_link_libraries(MiniRedis PRIVATE miniredis_core miniredis_warnings)
 # process memory queries. Used by the HTTP server; tested without a network.
 add_library(
     miniredis_service STATIC
+    src/server/Health.cpp
     src/server/MiniRedisService.cpp
     src/server/ProcessMemory.cpp
     src/server/ServerConfig.cpp
+    src/server/ShutdownSignal.cpp
 )
 
 target_link_libraries(miniredis_service PUBLIC miniredis_core PRIVATE miniredis_warnings)
@@ -86,6 +94,32 @@ if(WIN32)
 endif()
 
 # ---------------------------------------------------------------------------
+# Security: users, roles, password hashing (libsodium)
+# ---------------------------------------------------------------------------
+# libsodium provides Argon2id password hashing, secure random numbers and
+# constant-time comparison, so MiniRedis implements no cryptography itself
+# (docs/security.md). It is the one required third-party library:
+#   MSYS2:          pacman -S mingw-w64-x86_64-libsodium
+#   Debian/Ubuntu:  apt install libsodium-dev
+#   macOS:          brew install libsodium
+# The compiler's own prefix is searched too (MSYS2's CMake does this by
+# itself; a standalone CMake does not know about /mingw64).
+get_filename_component(MINIREDIS_COMPILER_PREFIX "${CMAKE_CXX_COMPILER}" DIRECTORY)
+get_filename_component(MINIREDIS_COMPILER_PREFIX "${MINIREDIS_COMPILER_PREFIX}" DIRECTORY)
+find_path(SODIUM_INCLUDE_DIR sodium.h HINTS "${MINIREDIS_COMPILER_PREFIX}/include")
+find_library(SODIUM_LIBRARY NAMES sodium libsodium HINTS "${MINIREDIS_COMPILER_PREFIX}/lib")
+if(NOT SODIUM_INCLUDE_DIR OR NOT SODIUM_LIBRARY)
+    message(FATAL_ERROR
+        "libsodium was not found. Install it (MSYS2: pacman -S mingw-w64-x86_64-libsodium; "
+        "Debian/Ubuntu: apt install libsodium-dev; macOS: brew install libsodium) or set "
+        "SODIUM_INCLUDE_DIR and SODIUM_LIBRARY.")
+endif()
+
+add_library(miniredis_security STATIC src/security/Security.cpp)
+target_include_directories(miniredis_security SYSTEM PRIVATE ${SODIUM_INCLUDE_DIR})
+target_link_libraries(miniredis_security PUBLIC miniredis_core ${SODIUM_LIBRARY} PRIVATE miniredis_warnings)
+
+# ---------------------------------------------------------------------------
 # TCP networking (always built; no third-party dependencies)
 # ---------------------------------------------------------------------------
 # Sockets, the line protocol, the TCP server and client.
@@ -93,23 +127,35 @@ add_library(
     miniredis_net STATIC
     src/net/ConnectionLimiter.cpp
     src/net/LineProtocol.cpp
+    src/net/RespProtocol.cpp
     src/net/Socket.cpp
     src/net/TcpClient.cpp
     src/net/TcpServer.cpp
     src/net/TcpServerConfig.cpp
+    src/net/WireProtocol.cpp
 )
 
-target_link_libraries(miniredis_net PUBLIC miniredis_service PRIVATE miniredis_warnings)
+target_link_libraries(miniredis_net PUBLIC miniredis_service miniredis_security PRIVATE miniredis_warnings)
 if(WIN32)
     # Winsock 2
     target_link_libraries(miniredis_net PUBLIC ws2_32)
 endif()
 
+# Central configuration: settings table, file/environment/command-line
+# loading, validation and runtime reload (config/Config.hpp). Used by every
+# program that reads server settings.
+add_library(miniredis_config STATIC src/config/Config.cpp)
+target_link_libraries(miniredis_config PUBLIC miniredis_net PRIVATE miniredis_warnings)
+
 add_executable(MiniRedisTcpServer src/tcp_server_main.cpp)
-target_link_libraries(MiniRedisTcpServer PRIVATE miniredis_net miniredis_warnings)
+target_link_libraries(MiniRedisTcpServer PRIVATE miniredis_config miniredis_warnings)
+
+# Reusable RESP client library (client/Client.hpp).
+add_library(miniredis_client STATIC src/client/Client.cpp)
+target_link_libraries(miniredis_client PUBLIC miniredis_net PRIVATE miniredis_warnings)
 
 add_executable(MiniRedisClient src/client_main.cpp)
-target_link_libraries(MiniRedisClient PRIVATE miniredis_net miniredis_warnings)
+target_link_libraries(MiniRedisClient PRIVATE miniredis_client miniredis_warnings)
 
 # ---------------------------------------------------------------------------
 # HTTP server for the web GUI (optional; downloads two header-only libraries)
@@ -123,12 +169,16 @@ if(MINIREDIS_BUILD_SERVER)
     add_library(miniredis_http STATIC src/server/HttpServer.cpp)
     target_link_libraries(
         miniredis_http
-        PUBLIC miniredis_service
+        PUBLIC miniredis_service miniredis_security
         PRIVATE miniredis_httplib miniredis_json miniredis_warnings
+    )
+    # Reported by GET /api/info.
+    target_compile_definitions(
+        miniredis_http PRIVATE MINIREDIS_HTTP_VERSION="${PROJECT_VERSION}" MINIREDIS_HTTP_BUILD_TYPE="$<IF:$<CONFIG:>,${CMAKE_BUILD_TYPE},$<CONFIG>>"
     )
 
     add_executable(MiniRedisServer src/server_main.cpp)
-    target_link_libraries(MiniRedisServer PRIVATE miniredis_http miniredis_net miniredis_warnings)
+    target_link_libraries(MiniRedisServer PRIVATE miniredis_http miniredis_config miniredis_warnings)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -228,6 +278,18 @@ target_link_libraries(line_protocol_tests PRIVATE miniredis_net miniredis_warnin
 add_test(NAME LineProtocol COMMAND line_protocol_tests)
 list(APPEND MINIREDIS_TESTS LineProtocol)
 
+add_executable(resp_protocol_tests tests/net/RespProtocolTest.cpp)
+target_include_directories(resp_protocol_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+target_link_libraries(resp_protocol_tests PRIVATE miniredis_net miniredis_warnings)
+add_test(NAME RespProtocol COMMAND resp_protocol_tests)
+list(APPEND MINIREDIS_TESTS RespProtocol)
+
+add_executable(resp_server_tests tests/net/RespServerTest.cpp)
+target_include_directories(resp_server_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+target_link_libraries(resp_server_tests PRIVATE miniredis_client miniredis_warnings)
+add_test(NAME RespServer COMMAND resp_server_tests)
+list(APPEND MINIREDIS_TESTS RespServer)
+
 # Real sockets on 127.0.0.1 with ephemeral ports.
 add_executable(
     tcp_server_tests
@@ -252,7 +314,72 @@ if(MINIREDIS_BUILD_SERVER)
 
     add_test(NAME HttpApi COMMAND http_api_tests)
     list(APPEND MINIREDIS_TESTS HttpApi)
+
+    # Sessions, CSRF, roles, user management, throttling and hardening.
+    add_executable(http_security_tests tests/server/HttpSecurityTest.cpp)
+    target_include_directories(http_security_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+    target_link_libraries(
+        http_security_tests
+        PRIVATE miniredis_http miniredis_httplib miniredis_json miniredis_warnings
+    )
+    add_test(NAME HttpSecurity COMMAND http_security_tests)
+    list(APPEND MINIREDIS_TESTS HttpSecurity)
 endif()
+
+# Structured logging.
+add_executable(logger_tests tests/log/LoggerTest.cpp)
+target_include_directories(logger_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+target_link_libraries(logger_tests PRIVATE miniredis_core miniredis_warnings)
+add_test(NAME Logger COMMAND logger_tests)
+
+add_executable(config_tests tests/config/ConfigTest.cpp)
+target_include_directories(config_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+target_link_libraries(config_tests PRIVATE miniredis_config miniredis_warnings)
+add_test(NAME Config COMMAND config_tests)
+list(APPEND MINIREDIS_TESTS Config)
+
+add_executable(security_tests tests/security/SecurityTest.cpp)
+target_include_directories(security_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+target_link_libraries(security_tests PRIVATE miniredis_client miniredis_warnings)
+add_test(NAME Security COMMAND security_tests)
+list(APPEND MINIREDIS_TESTS Security)
+
+add_executable(metrics_tests tests/metrics/MetricsTest.cpp)
+target_include_directories(metrics_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+target_link_libraries(metrics_tests PRIVATE miniredis_client miniredis_warnings)
+add_test(NAME Metrics COMMAND metrics_tests)
+list(APPEND MINIREDIS_TESTS Metrics)
+list(APPEND MINIREDIS_TESTS Logger)
+
+# Reliability: signals, health, restart, fault injection, and graceful
+# shutdown of the real server executables (run as child processes).
+add_executable(lifecycle_tests tests/server/LifecycleTest.cpp)
+target_include_directories(lifecycle_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+target_link_libraries(lifecycle_tests PRIVATE miniredis_client miniredis_warnings)
+target_compile_definitions(lifecycle_tests PRIVATE MINIREDIS_TCP_SERVER_EXE="$<TARGET_FILE:MiniRedisTcpServer>")
+add_dependencies(lifecycle_tests MiniRedisTcpServer)
+if(MINIREDIS_BUILD_SERVER)
+    target_compile_definitions(lifecycle_tests PRIVATE MINIREDIS_SERVER_EXE="$<TARGET_FILE:MiniRedisServer>")
+    add_dependencies(lifecycle_tests MiniRedisServer)
+endif()
+add_test(NAME Lifecycle COMMAND lifecycle_tests)
+list(APPEND MINIREDIS_TESTS Lifecycle)
+# Persistence: formats, recovery cases, write gate, fault injection, and
+# crash-restart runs of the real executables.
+add_executable(persistence_tests tests/persistence/PersistenceTest.cpp)
+target_include_directories(persistence_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+target_link_libraries(persistence_tests PRIVATE miniredis_client miniredis_warnings)
+target_compile_definitions(
+    persistence_tests PRIVATE MINIREDIS_TCP_SERVER_EXE="$<TARGET_FILE:MiniRedisTcpServer>"
+                              MINIREDIS_CLI_EXE="$<TARGET_FILE:MiniRedis>"
+)
+add_dependencies(persistence_tests MiniRedisTcpServer MiniRedis)
+if(MINIREDIS_BUILD_SERVER)
+    target_compile_definitions(persistence_tests PRIVATE MINIREDIS_SERVER_EXE="$<TARGET_FILE:MiniRedisServer>")
+    add_dependencies(persistence_tests MiniRedisServer)
+endif()
+add_test(NAME Persistence COMMAND persistence_tests)
+list(APPEND MINIREDIS_TESTS Persistence)
 
 # End-to-end scenarios: run the real MiniRedis executable with scripted input
 # and compare its stdout with an expected transcript (see RunScenario.cmake).

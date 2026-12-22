@@ -1538,6 +1538,76 @@ void parsesMemoryLimitSettings()
         CHECK(!setting.error.empty());
     }
 }
+void globPatterns()
+{
+    using miniredis::storage::globMatch;
+    CHECK(globMatch("", ""));
+    CHECK(!globMatch("", "a"));
+    CHECK(globMatch("*", ""));
+    CHECK(globMatch("*", "anything"));
+    CHECK(globMatch("user:*", "user:1"));
+    CHECK(!globMatch("user:*", "users:1"));
+    CHECK(globMatch("*:name", "user:1:name"));
+    CHECK(globMatch("u?er", "user"));
+    CHECK(!globMatch("u?er", "uer"));
+    CHECK(globMatch("a*b*c", "aXXbYYc"));
+    CHECK(!globMatch("a*b*c", "aXXbYY"));
+    CHECK(globMatch("*a*a*a*", "banana a"));
+    CHECK(globMatch("star\\*", "star*"));
+    CHECK(!globMatch("star\\*", "starX"));
+    CHECK(globMatch("q\\?", "q?"));
+    CHECK(globMatch("trailing\\", "trailing\\"));
+    // Long pattern against long text: no exponential backtracking.
+    CHECK(!globMatch(std::string(30, '*') + "b", std::string(5000, 'a')));
+}
+
+void scanPages()
+{
+    TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    for (int i = 0; i < 50; ++i) {
+        store.set("k" + std::string(i < 10 ? "0" : "") + std::to_string(i), "v" + std::to_string(i));
+    }
+    store.set("other", "x");
+    store.set("ttl-key", "caf\xC3\xA9");
+    CHECK(store.expire("ttl-key", seconds{10}));
+
+    std::vector<std::string> seen;
+    std::string after;
+    for (int page = 0; page < 20; ++page) {
+        const auto result = store.scan(after, "k*", 7, 100);
+        CHECK(result.total == 52);
+        CHECK(result.matched == 50);
+        for (const auto& entry : result.entries) {
+            seen.push_back(entry.key);
+        }
+        if (!result.more) {
+            break;
+        }
+        after = result.entries.back().key;
+    }
+    CHECK(seen.size() == 50);
+    CHECK(std::is_sorted(seen.begin(), seen.end()));
+    CHECK(seen.front() == "k00" && seen.back() == "k49");
+
+    // Values cut on a character boundary; sizes and TTLs.
+    const auto ttl = store.scan("", "ttl-key", 10, 4);
+    CHECK(ttl.entries.size() == 1);
+    CHECK(ttl.entries[0].value == "caf"); // "é" is two bytes: not split
+    CHECK(ttl.entries[0].valueBytes == 5);
+    CHECK(ttl.entries[0].ttl == milliseconds{10000});
+    CHECK(!store.scan("", "other", 10, 100).entries[0].ttl);
+    // Expired keys are not listed; scanning does not remove or touch them.
+    now += seconds{11};
+    CHECK(store.scan("", "", 100, 0).total == 51);
+    CHECK(store.scan("", "ttl-key", 10, 4).entries.empty());
+    // limit 0 counts only.
+    const auto counts = store.scan("", "k1*", 0, 0);
+    CHECK(counts.entries.empty() && counts.matched == 10 && counts.more);
+    // After the last key: nothing.
+    CHECK(store.scan("zzz", "", 10, 10).entries.empty());
+}
+
 } // namespace
 
 int main()
@@ -1624,6 +1694,8 @@ int main()
         {"random operations keep invariants", randomOperationsKeepInvariants},
         {"successful writes never exceed the limit", successfulWritesNeverExceedTheLimit},
         {"parses memory limit settings", parsesMemoryLimitSettings},
+        {"glob patterns", globPatterns},
+        {"scan pages", scanPages},
     };
 
     std::size_t failedTests = 0;

@@ -8,6 +8,7 @@
 #include "server/MiniRedisService.hpp"
 #include "server/ServerConfig.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <exception>
 #include <functional>
@@ -26,6 +27,19 @@ using nlohmann::json;
 namespace {
 
 int g_failedChecks = 0;
+
+// A string member, or "" when it is missing or not a string. Reads by
+// reference, avoiding json::value(), whose inlined conversion trips
+// GCC -O3 -Wnull-dereference false positives.
+std::string textField(const json& object, const char* key)
+{
+    if (!object.is_object()) {
+        return {};
+    }
+    const auto it = object.find(key);
+    return it != object.end() && it->is_string() ? it->get_ref<const std::string&>() : std::string{};
+}
+
 
 void reportFailure(const char* expr, const char* file, int line)
 {
@@ -60,6 +74,8 @@ struct Reply {
     httplib::Headers headers;
 };
 
+json keyValues(const Reply& reply); // defined below
+
 Reply toReply(const httplib::Result& result)
 {
     Reply reply;
@@ -88,20 +104,20 @@ Reply command(const std::string& text)
 
 bool succeeded(const Reply& reply, const std::string& output)
 {
-    return reply.status == 200 && reply.body.value("status", "") == "success" &&
+    return reply.status == 200 && textField(reply.body, "status") == "success" &&
            reply.body.value("output", "<missing>") == output;
 }
 
 bool failedWith(const Reply& reply, const std::string& error)
 {
-    return reply.status == 200 && reply.body.value("status", "") == "error" &&
+    return reply.status == 200 && textField(reply.body, "status") == "error" &&
            reply.body.value("error", "<missing>") == error;
 }
 
 bool badRequest(const Reply& reply, int status = 400)
 {
-    return reply.status == status && reply.body.is_object() && reply.body.value("status", "") == "error" &&
-           !reply.body.value("error", "").empty();
+    return reply.status == status && reply.body.is_object() && textField(reply.body, "status") == "error" &&
+           !textField(reply.body, "error").empty();
 }
 
 void reset()
@@ -115,7 +131,17 @@ void health()
 {
     const Reply reply = get("/api/health");
     CHECK(reply.status == 200);
-    CHECK(reply.body == (json{{"status", "ok"}, {"service", "MiniRedis"}}));
+    // The two original fields are unchanged; components were added.
+    CHECK(reply.body.at("status") == "ok");
+    CHECK(reply.body.at("service") == "MiniRedis");
+    CHECK(reply.body.at("uptimeSeconds").is_number_integer());
+    std::vector<std::string> names;
+    for (const json& component : reply.body.at("components")) {
+        names.push_back(component.at("name").get<std::string>());
+        CHECK(component.at("status") == "ok");
+        CHECK(component.at("detail").is_string());
+    }
+    CHECK(names == (std::vector<std::string>{"process", "http", "database", "expiry"}));
 }
 
 void setAndGet()
@@ -153,8 +179,8 @@ void helpAndExit()
 {
     reset();
     const Reply help = command("HELP");
-    CHECK(help.status == 200 && help.body.value("status", "") == "success");
-    CHECK(help.body.value("output", "").rfind("Available commands (command names are case-insensitive):", 0) == 0);
+    CHECK(help.status == 200 && textField(help.body, "status") == "success");
+    CHECK(textField(help.body, "output").rfind("Available commands (command names are case-insensitive):", 0) == 0);
 
     CHECK(succeeded(command("SET survives 1"), "OK"));
     const Reply exitReply = command("EXIT");
@@ -211,11 +237,11 @@ void malformedRequests()
     CHECK(badRequest(command("SET big " + std::string(kMaxBody + 10, 'x')), 413));
     // Unknown route and wrong method.
     const Reply notFound = get("/api/nope");
-    CHECK(notFound.status == 404 && notFound.body.value("status", "") == "error");
+    CHECK(notFound.status == 404 && textField(notFound.body, "status") == "error");
     const auto wrongMethod = client()->Get("/api/command");
     CHECK(wrongMethod && wrongMethod->status == 405);
     CHECK(wrongMethod && wrongMethod->get_header_value("Allow") == "POST, OPTIONS");
-    CHECK(wrongMethod && json::parse(wrongMethod->body, nullptr, false).value("status", "") == "error");
+    CHECK(wrongMethod && textField(json::parse(wrongMethod->body, nullptr, false), "status") == "error");
     const auto postToKeys = client()->Post("/api/keys", "{}", "application/json");
     CHECK(postToKeys && postToKeys->status == 405 && postToKeys->get_header_value("Allow") == "GET, OPTIONS");
     // Nothing above changed the data.
@@ -234,7 +260,17 @@ void emptyKeysAndValues()
     CHECK(succeeded(command("GET empty"), ""));
     CHECK(succeeded(command("EXISTS empty"), "1"));
     const Reply keys = get("/api/keys");
-    CHECK(keys.body["entries"] == (json::array({json{{"key", "empty"}, {"value", ""}}})));
+    CHECK(keyValues(keys) == (json::array({json{{"key", "empty"}, {"value", ""}}})));
+}
+
+// The key and value of each listed entry.
+json keyValues(const Reply& reply)
+{
+    json out = json::array();
+    for (const auto& entry : reply.body.at("entries")) {
+        out.push_back(json{{"key", entry.at("key")}, {"value", entry.at("value")}});
+    }
+    return out;
 }
 
 void longAndUnicodeValues()
@@ -254,15 +290,18 @@ void keyEnumeration()
 {
     reset();
     CHECK(get("/api/keys").body ==
-          (json{{"total", 0}, {"returned", 0}, {"limit", kKeyListLimit}, {"truncated", false},
-                {"entries", json::array()}}));
+          (json{{"total", 0}, {"matched", 0}, {"returned", 0}, {"limit", kKeyListLimit}, {"truncated", false},
+                {"nextCursor", nullptr}, {"entries", json::array()}}));
     (void)command("SET username Charan");
     (void)command("SET city Hyderabad");
     (void)command("SET role Developer");
     const Reply keys = get("/api/keys");
     CHECK(keys.status == 200);
     CHECK(keys.body["total"] == 3 && keys.body["returned"] == 3 && keys.body["truncated"] == false);
-    CHECK(keys.body["entries"] == (json::array({json{{"key", "city"}, {"value", "Hyderabad"}},
+    // Without parameters: full values, and the fields added for paging.
+    CHECK(keys.body["entries"][0] == (json{{"key", "city"}, {"value", "Hyderabad"}, {"valueBytes", 9},
+                                           {"valueTruncated", false}, {"ttlMs", nullptr}}));
+    CHECK(keyValues(keys) == (json::array({json{{"key", "city"}, {"value", "Hyderabad"}},
                                                 json{{"key", "role"}, {"value", "Developer"}},
                                                 json{{"key", "username"}, {"value", "Charan"}}})));
     // More keys than the listing limit.
@@ -316,8 +355,8 @@ void ttlCommandsAndCountersOverHttp()
     CHECK(stats.body["maxMemoryBytes"].is_null()); // this server has no limit
 
     const Reply info = command("INFO");
-    CHECK(info.body.value("status", "") == "success");
-    const std::string text = info.body.value("output", "");
+    CHECK(textField(info.body, "status") == "success");
+    const std::string text = textField(info.body, "output");
     CHECK(text.find("\nexpiring_keys:1\n") != std::string::npos);
     CHECK(text.find("\nmax_memory_bytes:0\n") != std::string::npos);
     CHECK(text.find("\neviction_policy:lru\n") != std::string::npos);
@@ -384,10 +423,123 @@ void corsHeaders()
                                                                        {"Access-Control-Request-Method", "POST"}});
     CHECK(preflight && preflight->status == 204);
     CHECK(preflight && preflight->get_header_value("Access-Control-Allow-Methods").find("POST") != std::string::npos);
-    CHECK(preflight && preflight->get_header_value("Access-Control-Allow-Headers") == "Content-Type");
+    CHECK(preflight && preflight->get_header_value("Access-Control-Allow-Headers") == "Content-Type, X-CSRF-Token");
 
     const auto deniedPreflight = c->Options("/api/command", httplib::Headers{{"Origin", "http://evil.test"}});
     CHECK(deniedPreflight && deniedPreflight->status == 403);
+}
+
+void metricsEndpoints()
+{
+    auto c = client();
+    CHECK(c->Post("/api/command", R"({"command":"SET metric 1"})", "application/json"));
+    CHECK(c->Post("/api/command", R"({"command":"GET metric"})", "application/json"));
+    const auto text = c->Get("/metrics");
+    CHECK(text && text->status == 200);
+    CHECK(text->get_header_value("Content-Type").rfind("text/plain; version=0.0.4", 0) == 0);
+    const std::string& body = text->body;
+    CHECK(body.find("# TYPE miniredis_commands_total counter\n") != std::string::npos);
+    CHECK(body.find("miniredis_commands_total{command=\"set\"} ") != std::string::npos);
+    CHECK(body.find("miniredis_http_requests_total{code=\"2xx\"} ") != std::string::npos);
+    CHECK(body.find("miniredis_command_duration_seconds_bucket{le=\"+Inf\"} ") != std::string::npos);
+    CHECK(body.find("miniredis_keys ") != std::string::npos);
+    CHECK(body.find("metric 1") == std::string::npos); // no keys or values in metrics
+
+    const auto json = get("/api/metrics");
+    CHECK(json.status == 200);
+    CHECK(json.body["timestampMs"].is_number());
+    CHECK(json.body["metrics"]["miniredis_keys"]["type"] == "gauge");
+    CHECK(json.body["metrics"]["miniredis_command_duration_seconds"]["type"] == "histogram");
+    const auto& latency = json.body["commandLatency"];
+    CHECK(latency["count"].get<double>() >= 2);
+    CHECK(latency["minMicros"].get<double>() <= latency["p50Micros"].get<double>());
+    CHECK(latency["p50Micros"].get<double>() <= latency["p95Micros"].get<double>());
+    CHECK(latency["p95Micros"].get<double>() <= latency["p99Micros"].get<double>());
+    CHECK(latency["p99Micros"].get<double>() <= latency["maxMicros"].get<double>());
+    CHECK(latency["counts"].size() == latency["boundsMicros"].size() + 1);
+    const auto& sets = json.body["metrics"]["miniredis_commands_total"]["series"];
+    bool found = false;
+    for (const auto& series : sets) {
+        if (series["labels"]["command"] == "set") {
+            found = series["value"].get<double>() >= 1;
+        }
+    }
+    CHECK(found);
+}
+
+void keyPages()
+{
+    for (int i = 0; i < 25; ++i) {
+        const std::string key = "page:" + std::string(i < 10 ? "0" : "") + std::to_string(i);
+        CHECK(command("SET " + key + " value-" + std::to_string(i)).body["status"] == "success");
+    }
+    CHECK(command("SET page:long " + std::string(300, 'x')).body["status"] == "success");
+    CHECK(command("EXPIRE page:long 100").body["status"] == "success");
+
+    // Walk all pages of "page:*" ten at a time.
+    std::vector<std::string> seen;
+    std::string after;
+    int pages = 0;
+    while (true) {
+        const auto reply = get("/api/keys?match=page:*&limit=5&valueLimit=64" +
+                               (after.empty() ? std::string() : "&after=" + after));
+        CHECK(reply.status == 200);
+        CHECK(reply.body["matched"] == 26);
+        CHECK(reply.body["limit"] == 5);
+        for (const auto& entry : reply.body["entries"]) {
+            seen.push_back(entry["key"].get<std::string>());
+        }
+        ++pages;
+        if (reply.body["nextCursor"].is_null()) {
+            CHECK(reply.body["truncated"] == false);
+            break;
+        }
+        CHECK(reply.body["truncated"] == true);
+        after = reply.body["nextCursor"].get<std::string>();
+        if (pages > 8) {
+            break;
+        }
+    }
+    CHECK(pages == 6);
+    CHECK(seen.size() == 26);
+    CHECK(std::is_sorted(seen.begin(), seen.end()));
+    CHECK(std::adjacent_find(seen.begin(), seen.end()) == seen.end());
+
+    // Value previews, sizes and TTLs.
+    const auto one = get("/api/keys?match=page:lon?&valueLimit=64");
+    CHECK(one.body["returned"] == 1);
+    const auto& entry = one.body["entries"][0];
+    CHECK(entry["value"].get<std::string>().size() == 64);
+    CHECK(entry["valueBytes"] == 300);
+    CHECK(entry["valueTruncated"] == true);
+    CHECK(entry["ttlMs"].get<long long>() > 90'000);
+    const auto plain = get("/api/keys?match=page:07");
+    CHECK(plain.body["entries"][0]["value"] == "value-7");
+    CHECK(plain.body["entries"][0]["valueTruncated"] == false);
+    CHECK(plain.body["entries"][0]["ttlMs"].is_null());
+    CHECK(get("/api/keys?match=nothing-matches-*").body["returned"] == 0);
+
+    // Bad parameters.
+    CHECK(get("/api/keys?limit=0").status == 400);
+    CHECK(get("/api/keys?limit=abc").status == 400);
+    CHECK(get("/api/keys?limit=100000").status == 400);
+    CHECK(get("/api/keys?valueLimit=-1").status == 400);
+    CHECK(get("/api/keys?match=" + std::string(300, 'a')).status == 400);
+    CHECK(command("DELETE page:long").body["status"] == "success");
+}
+
+void serverInfo()
+{
+    const auto reply = get("/api/info");
+    CHECK(reply.status == 200);
+    CHECK(reply.body["service"] == "MiniRedis");
+    CHECK(!reply.body["version"].get<std::string>().empty());
+    CHECK(reply.body["compiler"].is_string());
+    CHECK(reply.body["http"]["port"].get<int>() > 0);
+    CHECK(reply.body["authEnabled"] == false);
+    CHECK(reply.body["commands"].get<int>() > 10);
+    CHECK(reply.body["configuration"].is_array()); // authentication off: shown
+    CHECK(reply.body["components"].is_array());
 }
 
 } // namespace
@@ -400,6 +552,7 @@ int main()
     config.allowedOrigins = {kAllowedOrigin};
     config.keyListLimit = kKeyListLimit;
     config.maxRequestBodyBytes = kMaxBody;
+    config.rateLimitPerSecond = 0; // the concurrency test sends hundreds of requests at once
 
     miniredis::server::MiniRedisService service;
     miniredis::server::HttpServer server(service, config);
@@ -428,6 +581,9 @@ int main()
         {"shared state across clients", sharedStateAcrossClients},
         {"concurrent requests", concurrentRequests},
         {"CORS headers and preflight", corsHeaders},
+        {"metrics endpoints", metricsEndpoints},
+        {"key pages", keyPages},
+        {"server info", serverInfo},
     };
 
     std::size_t failedTests = 0;

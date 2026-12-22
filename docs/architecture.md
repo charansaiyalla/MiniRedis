@@ -282,7 +282,7 @@ Design choices and their trade-offs:
 
 ## G. TCP server and thread pool
 
-The TCP server is a third front end, using a line protocol (one command per line; length-prefixed `OK`/`ERR`/`BYE` responses; not RESP). Like the HTTP server, it changes none of the four layers: it calls `MiniRedisService::execute` through a `LineHandler`.
+The TCP server is a third front end, with two protocols on two ports: a line protocol (one command per line; length-prefixed `OK`/`ERR`/`BYE` responses) and a RESP2 subset ([protocol.md](protocol.md)). Like the HTTP server, it changes none of the four layers. The line protocol calls `MiniRedisService::execute` through a `LineHandler`. RESP calls `MiniRedisService::executeArguments`, which parses an argument vector (`Parser::parseArguments`) and returns the processor's typed `Reply` instead of text. `TcpServer` gets framing and error frames from a `WireProtocol` object, so connection handling, limits, batching and shutdown are shared by both protocols.
 
 ```mermaid
 flowchart LR
@@ -307,7 +307,8 @@ flowchart LR
 - **`Socket`** (`include/net/Socket.hpp`): RAII sockets over Winsock 2 or BSD sockets; all platform code lives in `Socket.cpp`.
 - **`LineFramer`, `encodeResponse`, `ResponseDecoder`** (`include/net/LineProtocol.hpp`): the protocol, as pure functions and classes without sockets, so they are unit-tested on their own.
 - **`TcpServer`** (`include/net/TcpServer.hpp`): one I/O thread owns the listener and every connection (non-blocking sockets). It reads into each connection's framer, hands up to 64 complete lines at a time to the pool, and writes the responses that workers hand back. A connection has at most one batch running, so its responses keep request order. Idle connections use no thread. A `ConnectionLimiter` caps open connections with RAII slots.
-- **`TcpClient`** (`include/net/TcpClient.hpp`): a blocking client, used by `MiniRedisClient`, the tests and the benchmark.
+- **`TcpClient`** (`include/net/TcpClient.hpp`): a blocking line-protocol client, used by `MiniRedisClient --line`, the tests and the benchmark.
+- **`client::Client`** (`include/client/Client.hpp`): the RESP client library, with connect and operation timeouts, pipelining and no automatic retry.
 - **Composition roots:**
   - `src/tcp_server_main.cpp` (`MiniRedisTcpServer`) creates a service and a TCP server;
   - `src/server_main.cpp` (`MiniRedisServer`) gives one service to both the HTTP and the TCP server, so they share one database;
@@ -315,10 +316,32 @@ flowchart LR
 
 Each process has its own database: the CLI, `MiniRedisTcpServer` and `MiniRedisServer` never share data with one another. Design, protocol, limits and shutdown: [networking.md](networking.md).
 
+## H. Persistence
+
+Persistence is optional (`MINIREDIS_PERSISTENCE=on`). It sits beside the four layers rather than between them, and connects through two narrow interfaces:
+
+- **`StorageEngine::setJournal`**: under its own lock, the engine reports each write operation's changes as one group of `Mutation`s. That includes evictions; expiries are not recorded, because stored expiry times are absolute. The `PersistenceManager` encodes the group into one checksummed AOF record.
+- **`processor::WriteGate`**: for the commands marked `writes` in the command table, the `CommandProcessor` calls `beforeWrite()` (refused after a disk failure) and `afterWrite()`. With `fsync always`, `afterWrite()` waits for the record's `fsync`; it reports an error if the write could not be persisted.
+
+```mermaid
+flowchart LR
+    Proc["CommandProcessor"] -- "beforeWrite / afterWrite" --> PM["PersistenceManager"]
+    Proc --> Engine["StorageEngine"]
+    Engine -- "journal(group) under the lock" --> PM
+    PM -- "writer thread: write + fsync" --> AOF[("appendonly.N.aof")]
+    PM -- "maintenance thread: snapshot" --> Snap[("dump.mrdb")]
+    Snap -. "recovery at start-up" .-> Engine
+    AOF -. "replay" .-> Engine
+```
+
+`MiniRedisService` owns the manager when persistence is on, and so does `main.cpp` for the CLI. Recovery runs in the service's constructor, before the expiry worker starts and before any server listens. Shutdown closes persistence (final snapshot, flush) after the servers stop. Design, formats, durability guarantees and recovery rules: [persistence.md](persistence.md).
+
 | Choice | Reason | Trade-off |
 | --- | --- | --- |
 | One I/O thread + worker pool | Thousands of mostly idle connections need no threads; parsing and formatting for different clients overlap on the workers (database calls take turns under the engine lock) | One thread does all socket work: a throughput ceiling (about 50–85k requests/s here) |
 | `poll`/`WSAPoll` | Portable, in the standard system libraries | O(connections) per wake-up; `epoll`/IOCP scale better |
 | At most one task in flight per connection | Responses stay in request order with no sequence numbers | One client's pipelined commands run one batch at a time |
 | Loopback socket pair to wake the I/O thread | Works with `WSAPoll`, which accepts only sockets | Two extra sockets per server |
-| Own line protocol, not RESP | Simple to read, type and test; length prefixes make any payload safe | Redis clients cannot connect |
+| Own line protocol, kept next to RESP | Simple to read, type and test; length prefixes make any payload safe | Requests are text: no binary keys or values |
+| RESP2 subset on a separate port, not detected | Binary-safe, typed, pipelined; the port says which protocol is spoken, so no input is ever misread | A second port to configure |
+| Typed `Reply` in the processor, rendered to text for the CLI | One implementation of every command for all front ends | The CLI text and RESP must be kept consistent; tests compare them |

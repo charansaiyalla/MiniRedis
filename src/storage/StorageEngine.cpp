@@ -7,6 +7,7 @@
 #include <limits>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <unordered_map>
 
 namespace miniredis::storage {
@@ -56,6 +57,21 @@ std::string memoryLimitMessage(std::size_t limit, std::size_t needed)
 }
 
 } // namespace
+
+// Flushes the current operation's mutations to the journal when a public
+// write ends, whether it returns or throws: evictions that already happened
+// must be recorded either way. Declared after the lock_guard, so it runs
+// while the lock is still held.
+class JournalScope {
+public:
+    explicit JournalScope(const StorageEngine& engine) noexcept : engine_(engine) {}
+    JournalScope(const JournalScope&) = delete;
+    JournalScope& operator=(const JournalScope&) = delete;
+    ~JournalScope() { engine_.flushJournal(); }
+
+private:
+    const StorageEngine& engine_;
+};
 
 MemoryLimitError::MemoryLimitError(std::size_t limit, std::size_t needed)
     : std::runtime_error(memoryLimitMessage(limit, needed)), limit_(limit), needed_(needed)
@@ -331,6 +347,9 @@ void StorageEngine::evictUntil(Done done, IsWritten isWritten)
             pos = candidate;
             continue;
         }
+        if (journal_) {
+            record({Mutation::Kind::Delete, **candidate, {}, 0, std::nullopt});
+        }
         eraseEntry(entryIn(data_, *candidate));
         ++evictedKeys_;
     }
@@ -440,6 +459,7 @@ StorageEngine::Map::iterator StorageEngine::writeValue(const std::string& key, c
 void StorageEngine::set(const std::string& key, const std::string& value)
 {
     const std::lock_guard lock(mutex_);
+    const JournalScope journal(*this);
     requireValidKey(key);
     const TimePoint current = now();
     reclaimExpired(current, kExpireBatchPerWrite);
@@ -449,13 +469,14 @@ void StorageEngine::set(const std::string& key, const std::string& value)
     const auto isWritten = [&key](const std::string& candidate) { return candidate == key; };
     growForNewKeys(isNew ? 1 : 0); // may rehash: existing is not used below
     makeRoom(entryBytes(key.size(), value.size(), false), freed, current, isWritten);
-    writeValue(key, value);
+    recordSet(writeValue(key, value), current);
     trimToLimit(current, isWritten);
 }
 
 void StorageEngine::set(const std::string& key, const std::string& value, std::chrono::milliseconds ttl)
 {
     const std::lock_guard lock(mutex_);
+    const JournalScope journal(*this);
     requireValidKey(key);
     requireValidTtl(ttl);
     const TimePoint current = now();
@@ -480,12 +501,14 @@ void StorageEngine::set(const std::string& key, const std::string& value, std::c
     position->second = &it->first;
     it->second.expiry = position;
     account(*it);
+    recordSet(it, current);
     trimToLimit(current, isWritten);
 }
 
 void StorageEngine::setMany(const std::vector<std::pair<std::string, std::string>>& pairs)
 {
     const std::lock_guard lock(mutex_);
+    const JournalScope journal(*this);
     // Validate everything first, so a bad key never leaves a partial write.
     for (const auto& pair : pairs) {
         requireValidKey(pair.first);
@@ -523,7 +546,7 @@ void StorageEngine::setMany(const std::vector<std::pair<std::string, std::string
     // Pair by pair, as before: every pair gets its own version and the last
     // pair becomes the most recently used key.
     for (const auto& [key, value] : pairs) {
-        writeValue(key, value);
+        recordSet(writeValue(key, value), current);
     }
     trimToLimit(current, isWritten);
 }
@@ -564,6 +587,7 @@ std::vector<std::optional<std::string>> StorageEngine::getMany(const std::vector
 IncrementResult StorageEngine::incrementBy(const std::string& key, std::int64_t delta)
 {
     const std::lock_guard lock(mutex_);
+    const JournalScope journal(*this);
     requireValidKey(key);
     const TimePoint current = now();
     reclaimExpired(current, kExpireBatchPerWrite);
@@ -600,8 +624,9 @@ IncrementResult StorageEngine::incrementBy(const std::string& key, std::int64_t 
         it->second.version = nextVersion();
         account(*it);
         touch(it);
+        recordSet(it, current);
     } else {
-        insertEntry(key, std::move(text));
+        recordSet(insertEntry(key, std::move(text)), current);
     }
     trimToLimit(current, isWritten);
     return *updated;
@@ -610,12 +635,16 @@ IncrementResult StorageEngine::incrementBy(const std::string& key, std::int64_t 
 bool StorageEngine::remove(const std::string& key)
 {
     const std::lock_guard lock(mutex_);
+    const JournalScope journal(*this);
     requireValidKey(key);
     const TimePoint current = now();
     reclaimExpired(current, kExpireBatchPerWrite);
     const auto it = findLive(key, current);
     if (it == data_.end()) {
         return false;
+    }
+    if (journal_) {
+        record({Mutation::Kind::Delete, key, {}, 0, std::nullopt});
     }
     eraseEntry(it);
     return true;
@@ -641,6 +670,7 @@ std::optional<std::uint64_t> StorageEngine::version(const std::string& key) cons
 bool StorageEngine::expire(const std::string& key, std::chrono::milliseconds ttl)
 {
     const std::lock_guard lock(mutex_);
+    const JournalScope journal(*this);
     requireValidKey(key);
     requireValidTtl(ttl);
     const TimePoint current = now();
@@ -654,6 +684,9 @@ bool StorageEngine::expire(const std::string& key, std::chrono::milliseconds ttl
     const auto isWritten = [&key](const std::string& candidate) { return candidate == key; };
     makeRoom(entryBytes(key.size(), it->second.value.size(), true), entryBytes(*it), current, isWritten);
     setExpiry(it, current + ttl);
+    if (journal_) {
+        record({Mutation::Kind::Expire, key, {}, 0, ttl});
+    }
     trimToLimit(current, isWritten);
     return true;
 }
@@ -677,6 +710,7 @@ TtlInfo StorageEngine::ttl(const std::string& key) const
 bool StorageEngine::persist(const std::string& key)
 {
     const std::lock_guard lock(mutex_);
+    const JournalScope journal(*this);
     requireValidKey(key);
     const TimePoint current = now();
     reclaimExpired(current, kExpireBatchPerWrite);
@@ -685,6 +719,9 @@ bool StorageEngine::persist(const std::string& key)
         return false;
     }
     clearExpiry(it);
+    if (journal_) {
+        record({Mutation::Kind::Persist, key, {}, 0, std::nullopt});
+    }
     return true;
 }
 
@@ -703,6 +740,10 @@ std::size_t StorageEngine::size() const
 void StorageEngine::clear()
 {
     const std::lock_guard lock(mutex_);
+    const JournalScope journal(*this);
+    if (journal_) {
+        record({Mutation::Kind::Clear, {}, {}, 0, std::nullopt});
+    }
     // lastVersion_ is deliberately kept, so versions are never reused.
     // Cleared keys were deleted, not expired or evicted, so those counters
     // are kept too, as is the memory limit.
@@ -729,9 +770,109 @@ std::vector<std::pair<std::string, std::string>> StorageEngine::entries() const
     return result;
 }
 
+bool globMatch(std::string_view pattern, std::string_view text)
+{
+    // Iterative matcher with one backtrack point for the last '*': linear in
+    // practice, no recursion.
+    std::size_t p = 0;
+    std::size_t t = 0;
+    std::size_t starP = std::string_view::npos;
+    std::size_t starT = 0;
+    while (t < text.size()) {
+        if (p < pattern.size() && pattern[p] == '*') {
+            starP = p++;
+            starT = t;
+            continue;
+        }
+        if (p < pattern.size()) {
+            char expected = pattern[p];
+            bool any = expected == '?';
+            std::size_t width = 1;
+            if (expected == '\\' && p + 1 < pattern.size()) {
+                expected = pattern[p + 1];
+                any = false;
+                width = 2;
+            }
+            if (any || expected == text[t]) {
+                p += width;
+                ++t;
+                continue;
+            }
+        }
+        if (starP == std::string_view::npos) {
+            return false;
+        }
+        p = starP + 1;
+        t = ++starT;
+    }
+    while (p < pattern.size() && pattern[p] == '*') {
+        ++p;
+    }
+    return p == pattern.size();
+}
+
+StorageEngine::ScanPage StorageEngine::scan(std::string_view after, std::string_view pattern, std::size_t limit,
+                                            std::size_t valueLimit) const
+{
+    const std::lock_guard lock(mutex_);
+    const TimePoint current = now();
+    ScanPage page;
+    // The `limit` smallest matching keys above `after`, in a max-heap.
+    const auto byKey = [](const Map::value_type* a, const Map::value_type* b) { return a->first < b->first; };
+    std::vector<const Map::value_type*> heap;
+    heap.reserve(std::min(limit, data_.size()) + 1);
+    std::size_t candidates = 0;
+    for (const auto& item : data_) {
+        if (isExpired(item.second, current)) {
+            continue;
+        }
+        ++page.total;
+        if (!pattern.empty() && !globMatch(pattern, item.first)) {
+            continue;
+        }
+        ++page.matched;
+        if (item.first <= after && !after.empty()) {
+            continue;
+        }
+        ++candidates;
+        if (limit == 0) {
+            continue;
+        }
+        if (heap.size() < limit) {
+            heap.push_back(&item);
+            std::push_heap(heap.begin(), heap.end(), byKey);
+        } else if (item.first < heap.front()->first) {
+            std::pop_heap(heap.begin(), heap.end(), byKey);
+            heap.back() = &item;
+            std::push_heap(heap.begin(), heap.end(), byKey);
+        }
+    }
+    std::sort_heap(heap.begin(), heap.end(), byKey);
+    page.more = candidates > heap.size();
+    page.entries.reserve(heap.size());
+    for (const auto* item : heap) {
+        ScanEntry entry;
+        entry.key = item->first;
+        const std::string& value = item->second.value;
+        entry.valueBytes = value.size();
+        std::size_t cut = std::min(value.size(), valueLimit);
+        // Do not split a UTF-8 character: back up over continuation bytes.
+        while (cut < value.size() && cut > 0 && (static_cast<unsigned char>(value[cut]) & 0xC0U) == 0x80U) {
+            --cut;
+        }
+        entry.value.assign(value, 0, cut);
+        if (item->second.expiry) {
+            entry.ttl = std::chrono::duration_cast<std::chrono::milliseconds>((*item->second.expiry)->first - current);
+        }
+        page.entries.push_back(std::move(entry));
+    }
+    return page;
+}
+
 void StorageEngine::setMaxMemory(std::optional<std::size_t> bytes)
 {
     const std::lock_guard lock(mutex_);
+    const JournalScope journal(*this);
     if (bytes && *bytes == 0) {
         throw std::invalid_argument("StorageEngine: memory limit must be positive (use nullopt for no limit)");
     }
@@ -755,6 +896,167 @@ StorageEngine::MemoryEstimate StorageEngine::memoryEstimate() const
 {
     const std::lock_guard lock(mutex_);
     return {dataBytes_ - pendingExpiredDataBytes(now()), currentUsage()};
+}
+
+// --- Persistence support -----------------------------------------------------
+
+void StorageEngine::record(Mutation mutation) const
+{
+    journalBuffer_.push_back(std::move(mutation));
+}
+
+void StorageEngine::recordSet(Map::iterator it, TimePoint current) const
+{
+    if (!journal_) {
+        return;
+    }
+    std::optional<std::chrono::milliseconds> ttl;
+    if (it->second.expiry) {
+        // Rounded up: a key must not be replayed as already expired while
+        // it still has time left.
+        ttl = std::chrono::ceil<std::chrono::milliseconds>((*it->second.expiry)->first - current);
+    }
+    record({Mutation::Kind::Set, it->first, it->second.value, it->second.version, ttl});
+}
+
+void StorageEngine::flushJournal() const noexcept
+{
+    if (journalBuffer_.empty()) {
+        return;
+    }
+    try {
+        if (journal_) {
+            journal_(journalBuffer_);
+        }
+    } catch (...) {
+        // The journal reports its own failures; the engine's data is
+        // already changed and stays consistent.
+    }
+    journalBuffer_.clear();
+}
+
+void StorageEngine::setJournal(Journal journal)
+{
+    const std::lock_guard lock(mutex_);
+    journal_ = std::move(journal);
+    journalBuffer_.clear();
+}
+
+StorageEngine::Snapshot StorageEngine::snapshot(const std::function<void()>& atomically) const
+{
+    const std::lock_guard lock(mutex_);
+    if (atomically) {
+        atomically();
+    }
+    const TimePoint current = now();
+    Snapshot result;
+    result.lastVersion = lastVersion_;
+    result.entries.reserve(data_.size());
+    // The recency list runs from most to least recently used.
+    for (auto node = recency_.rbegin(); node != recency_.rend(); ++node) {
+        const auto it = entryIn(data_, *node);
+        if (isExpired(it->second, current)) {
+            continue;
+        }
+        std::optional<std::chrono::milliseconds> ttl;
+        if (it->second.expiry) {
+            ttl = std::chrono::ceil<std::chrono::milliseconds>((*it->second.expiry)->first - current);
+        }
+        result.entries.push_back({it->first, it->second.value, it->second.version, ttl});
+    }
+    return result;
+}
+
+bool StorageEngine::applyMutation(const Mutation& mutation)
+{
+    const std::lock_guard lock(mutex_);
+    const TimePoint current = now();
+    const bool expiredAlready = mutation.ttl && *mutation.ttl <= std::chrono::milliseconds::zero();
+    switch (mutation.kind) {
+    case Mutation::Kind::Set: {
+        requireValidKey(mutation.key);
+        if (expiredAlready) {
+            const auto it = data_.find(mutation.key);
+            if (it != data_.end()) {
+                eraseEntry(it);
+            }
+            return false;
+        }
+        const std::uint64_t before = lastVersion_;
+        const auto it = writeValue(mutation.key, mutation.value);
+        if (mutation.ttl) {
+            setExpiry(it, current + *mutation.ttl);
+        }
+        it->second.version = mutation.version;
+        lastVersion_ = std::max(before, mutation.version);
+        return true;
+    }
+    case Mutation::Kind::Delete: {
+        const auto it = data_.find(mutation.key);
+        if (it == data_.end()) {
+            return false;
+        }
+        eraseEntry(it);
+        return true;
+    }
+    case Mutation::Kind::Clear:
+        expiries_.clear();
+        recency_.clear();
+        data_.clear();
+        usedBytes_ = 0;
+        dataBytes_ = 0;
+        return true;
+    case Mutation::Kind::Expire: {
+        const auto it = data_.find(mutation.key);
+        if (it == data_.end() || !mutation.ttl) {
+            return false;
+        }
+        if (expiredAlready) {
+            eraseEntry(it);
+            return true;
+        }
+        setExpiry(it, current + *mutation.ttl);
+        return true;
+    }
+    case Mutation::Kind::Persist: {
+        const auto it = data_.find(mutation.key);
+        if (it == data_.end() || !it->second.expiry) {
+            return false;
+        }
+        clearExpiry(it);
+        return true;
+    }
+    }
+    return false;
+}
+
+void StorageEngine::restoreLastVersion(std::uint64_t version)
+{
+    const std::lock_guard lock(mutex_);
+    lastVersion_ = std::max(lastVersion_, version);
+}
+
+void StorageEngine::shrinkIndex()
+{
+    const std::lock_guard lock(mutex_);
+    // Rehashing moves no element: the key pointers held by the recency
+    // list and the expiry index stay valid.
+    data_.rehash(0);
+}
+
+std::optional<std::size_t> StorageEngine::tryProbe(std::chrono::milliseconds timeout) const
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        std::unique_lock lock(mutex_, std::try_to_lock);
+        if (lock.owns_lock()) {
+            return data_.size();
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return std::nullopt;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 }
 
 StorageEngine::Stats StorageEngine::stats() const

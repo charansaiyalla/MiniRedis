@@ -1,8 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <mutex>
 #include <stop_token>
 #include <thread>
@@ -46,11 +48,28 @@ public:
     // Stops the thread and waits for it. Safe to call more than once.
     void stop();
 
+    // Heartbeat, for health checks. The thread records the time of every
+    // completed sweep; a sweep that throws is counted and logged, and the
+    // thread carries on with the next one.
+    struct Status {
+        bool running = false;                            // the thread is alive
+        std::chrono::steady_clock::time_point lastSweep; // start-up time before the first sweep
+        std::chrono::milliseconds interval{0};
+        std::uint64_t sweeps = 0;
+        std::uint64_t failures = 0;
+    };
+    [[nodiscard]] Status status() const;
+
 private:
     void run(const std::stop_token& stopToken);
+    void sweep();
 
     StorageEngine& storage_;
     Options options_;
+    std::atomic<std::int64_t> lastSweepTicks_; // steady_clock ticks
+    std::atomic<std::uint64_t> sweeps_{0};
+    std::atomic<std::uint64_t> failures_{0};
+    std::atomic<bool> running_{false};
     std::mutex mutex_;                   // for waiting on wake_ only
     std::condition_variable_any wake_;
     std::jthread thread_;                // last: starts after everything above

@@ -37,7 +37,7 @@ A key-value store maps unique keys to values, like a dictionary. An *in-memory* 
   - RAM is limited and more expensive than disk.
   - Unless the store also writes its data somewhere durable, everything is lost when the process stops.
 
-MiniRedis has no persistence: its data lives only as long as the process.
+By default MiniRedis keeps its data only as long as the process. With `MINIREDIS_PERSISTENCE=on`, it also writes every change to an append-only file and takes periodic snapshots, so the data survives restarts and crashes ([persistence.md](persistence.md)).
 
 ## How MiniRedis relates to Redis
 

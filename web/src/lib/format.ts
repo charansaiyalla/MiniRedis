@@ -32,3 +32,37 @@ export function formatPercent(part: number, whole: number): string {
 export function formatTime(date: Date): string {
   return date.toLocaleTimeString('en-GB', { hour12: false });
 }
+
+// 1530 -> "1.53 ms", 12.4 -> "12.4 µs", 2_500_000 -> "2.50 s".
+export function formatMicros(micros: number | undefined): string {
+  if (micros === undefined || !Number.isFinite(micros) || micros < 0) return '—';
+  const [value, unit] = micros >= 1e6 ? [micros / 1e6, 's'] : micros >= 1e3 ? [micros / 1e3, 'ms'] : [micros, 'µs'];
+  const digits = value < 10 ? 2 : value < 100 ? 1 : 0;
+  return `${value.toFixed(digits)} ${unit}`;
+}
+
+// 1234.5 -> "1,235/s"; 0.25 -> "0.25/s".
+export function formatRate(perSecond: number | undefined, unit = ''): string {
+  if (perSecond === undefined || !Number.isFinite(perSecond) || perSecond < 0) return '—';
+  const text = perSecond >= 100 ? formatCount(Math.round(perSecond)) : perSecond.toFixed(perSecond >= 10 ? 1 : 2);
+  return `${text}${unit}/s`;
+}
+
+// 93784 -> "1d 2h 3m"; 59 -> "59s".
+export function formatDuration(totalSeconds: number): string {
+  if (!Number.isFinite(totalSeconds) || totalSeconds < 0) return '—';
+  const seconds = Math.floor(totalSeconds);
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h ${minutes}m`;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m ${seconds % 60}s`;
+  return `${seconds}s`;
+}
+
+// Remaining TTL: 1500 -> "2s" (rounded up, as the TTL command does).
+export function formatTtl(ms: number | null): string {
+  if (ms === null) return 'none';
+  return formatDuration(Math.ceil(ms / 1000));
+}

@@ -13,13 +13,18 @@ The web GUI has two independently deployed parts:
 
 Read this before deploying:
 
-- There is **no authentication**. Anyone who finds the API URL can read every key and value, change them, and run `CLEAR`.
-- All visitors share **one** database. One user's data is visible to every other user.
-- CORS only stops *browsers on other sites* from reading responses. It does not stop curl, scripts or bots.
-- There is no rate limiting and no size quota beyond the 1 MiB request limit, so the database can be filled until the instance runs out of memory.
-- `MiniRedisServer` also runs the TCP line protocol ([networking.md](networking.md)). It listens on the container's loopback interface only (`127.0.0.1:6380`) and is not exposed, so it is unreachable from outside. Render's web services route only the HTTP port anyway. Do not set `MINIREDIS_TCP_HOST=0.0.0.0` on a public host: the TCP port has no authentication and no TLS either.
+- Authentication is **off by default**. Without it, anyone who finds the API URL can read every key and value, change them, and run `CLEAR`. For a public deployment, turn it on ([security.md](security.md)):
+  - set `MINIREDIS_AUTH=on`;
+  - set `MINIREDIS_ADMIN_PASSWORD` for the first start, then remove it;
+  - set `MINIREDIS_SECURE_COOKIES=on` (Render serves HTTPS);
+  - set `MINIREDIS_ALLOWED_ORIGINS` to the exact frontend URL;
+  - attach a persistent disk at `/data`, so the users file (`/data/users.db`) survives redeploys.
+- All logged-in users share **one** database. Roles limit what a user may do, not which keys they see.
+- CORS only stops *browsers on other sites* from reading responses. It does not stop curl, scripts or bots; authentication does.
+- Each client address is limited to 50 HTTP requests per second (`MINIREDIS_HTTP_RATE_LIMIT`). Behind Render's proxy all clients may share one address, so the limit applies to all of them together. There is no size quota beyond the 1 MiB request limit and `MINIREDIS_MAX_MEMORY`.
+- `MiniRedisServer` also runs the TCP line protocol ([networking.md](networking.md)) and RESP ([protocol.md](protocol.md)). They listen on the container's loopback interface only (`127.0.0.1:6380` and `127.0.0.1:6381`) and are not exposed, so they are unreachable from outside. Render's web services route only the HTTP port anyway. Do not set `MINIREDIS_TCP_HOST` or `MINIREDIS_RESP_HOST` to `0.0.0.0` on a public host: the TCP ports have no TLS.
 
-Use a public deployment as a demo only, with throwaway data. Adding authentication and per-user databases is listed as future work in [limitations_and_future_scope.md](limitations_and_future_scope.md).
+Without authentication, use a public deployment as a demo only, with throwaway data. Per-user databases are listed as future work in [limitations_and_future_scope.md](limitations_and_future_scope.md).
 
 ## 1. Backend on Render (Docker)
 
@@ -44,7 +49,7 @@ Steps:
 
 Behaviour to expect:
 
-- **Every restart, redeploy or instance sleep empties the database.** Data is never written to disk.
+- **Every restart, redeploy or instance sleep empties the database**, unless persistence is on *and* `/data` is on a persistent disk. On Render, that means attaching a persistent disk (a paid feature) mounted at `/data` and setting `MINIREDIS_PERSISTENCE=on`. Without a disk, the files are lost with the container ([persistence.md](persistence.md#8-operation)).
 - On free plans an idle service may be stopped and started again on the next request. The first request is slow, and the data is gone.
 - Keep one instance. Each instance has its own separate database, so scaling out would split the data.
 
@@ -55,10 +60,17 @@ docker build -t miniredis-server .
 docker run --rm -p 8080:8080 -e MINIREDIS_ALLOWED_ORIGINS=http://localhost:5173 miniredis-server
 ```
 
-To also reach the TCP server from your own machine, publish it on the host's loopback interface only:
+To keep the data across container restarts, turn persistence on and mount a volume at `/data` (the image sets `MINIREDIS_DATA_DIR=/data`):
 
 ```bash
-docker run --rm -p 8080:8080 -p 127.0.0.1:6380:6380 -e MINIREDIS_TCP_HOST=0.0.0.0 miniredis-server
+docker run --rm -p 8080:8080 -e MINIREDIS_PERSISTENCE=on -v miniredis-data:/data miniredis-server
+```
+
+To also reach the TCP servers from your own machine, publish them on the host's loopback interface only:
+
+```bash
+docker run --rm -p 8080:8080 -p 127.0.0.1:6380:6380 -p 127.0.0.1:6381:6381 \
+  -e MINIREDIS_TCP_HOST=0.0.0.0 -e MINIREDIS_RESP_HOST=0.0.0.0 miniredis-server
 ```
 
 ## 2. Frontend on Vercel
