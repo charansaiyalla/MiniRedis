@@ -13,11 +13,12 @@ namespace miniredis::parser {
 // check input), the CommandProcessor (to validate Commands defensively) and
 // the HELP / COMMANDS output, so the rules exist in exactly one place.
 enum class ArgumentRule {
-    None,          // no arguments:                PING
-    Key,           // exactly one key:             GET key
-    KeyAndValue,   // key + rest of line as value: SET key value
-    Keys,          // one or more keys:            MGET key [key ...]
-    KeyValuePairs, // one or more key-value pairs: MSET key value [key value ...]
+    None,           // no arguments:                PING
+    Key,            // exactly one key:             GET key
+    KeyAndValue,    // key + rest of line as value: SET key value [EX seconds]
+    KeyAndArgument, // a key and one more word:     EXPIRE key seconds
+    Keys,           // one or more keys:            MGET key [key ...]
+    KeyValuePairs,  // one or more key-value pairs: MSET key value [key value ...]
 };
 
 // Everything MiniRedis knows about one command.
@@ -45,7 +46,8 @@ struct CommandInfo {
 [[nodiscard]] std::string describeArgumentMismatch(ArgumentRule rule, std::size_t count);
 
 // True if the rule's arguments start with keys that must be non-empty, and
-// which positions those are: Key/KeyAndValue -> {0}; Keys -> every one;
+// which positions those are: Key/KeyAndValue/KeyAndArgument -> {0};
+// Keys -> every one;
 // KeyValuePairs -> every even position.
 [[nodiscard]] bool isKeyPosition(ArgumentRule rule, std::size_t position);
 

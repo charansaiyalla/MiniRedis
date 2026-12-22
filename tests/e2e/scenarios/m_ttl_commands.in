@@ -1,0 +1,36 @@
+SET session abc123 EX 300
+GET session
+TTL session
+SET name Charan
+TTL name
+EXPIRE name 60
+TTL name
+PERSIST name
+TTL name
+PERSIST name
+EXPIRE missing 10
+TTL missing
+EXISTS missing
+SET note meet at noon ex 120
+GET note
+TTL note
+SET literal value EX
+GET literal
+SET counter 10 EX 1000
+INCR counter
+TTL counter
+SET counter 5
+TTL counter
+EXPIRE name 0
+EXPIRE name -5
+EXPIRE name abc
+SET name changed EX 0
+SET fresh x EX 1.5
+GET name
+EXISTS fresh
+SET k EX 10
+EXPIRE name
+TTL
+PERSIST a b
+DBSIZE
+EXIT

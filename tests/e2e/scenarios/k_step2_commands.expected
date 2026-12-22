@@ -21,10 +21,15 @@ miniredis> 7
 miniredis> name:MiniRedis
 version:1.0.0
 keys:7
+expiring_keys:0
+expired_keys:0
+evicted_keys:0
 data_bytes:68
-estimated_memory_bytes:720
-commands:18
-miniredis> SET key value
+estimated_memory_bytes:<<number>>
+max_memory_bytes:0
+eviction_policy:lru
+commands:21
+miniredis> SET key value [EX seconds]
 GET key
 DELETE key
 EXISTS key
@@ -32,6 +37,9 @@ MSET key value [key value ...]
 MGET key [key ...]
 INCR key
 DECR key
+EXPIRE key seconds
+TTL key
+PERSIST key
 SIZE
 DBSIZE
 CLEAR

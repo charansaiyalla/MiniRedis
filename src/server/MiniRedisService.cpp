@@ -10,18 +10,20 @@ using miniredis::parser::ParseError;
 using miniredis::processor::CommandResult;
 using miniredis::processor::CommandStatus;
 
-MiniRedisService::MiniRedisService() : processor_(storage_)
+MiniRedisService::MiniRedisService() : MiniRedisService(std::nullopt) {}
+
+MiniRedisService::MiniRedisService(std::optional<std::size_t> maxMemoryBytes)
+    : processor_(storage_), expiry_(storage_)
 {
     // processor_ refers to storage_; members are initialised in declaration
     // order (storage_ before processor_), so the reference is valid.
+    storage_.setMaxMemory(maxMemoryBytes);
 }
 
 CommandResult MiniRedisService::execute(const std::string& commandLine)
 {
-    const std::lock_guard lock(mutex_);
-    // Same two steps as CLI::handleLine: parse, then execute. The parser
-    // never touches storage, but it runs under the lock too so a command is
-    // one indivisible step.
+    // Same two steps as CLI::handleLine: parse, then execute. No lock here:
+    // the parser is stateless and the command is one atomic engine call.
     const auto parsed = parser_.parse(commandLine);
     if (const auto* error = std::get_if<ParseError>(&parsed)) {
         return {CommandStatus::ERROR, error->message};
@@ -31,12 +33,9 @@ CommandResult MiniRedisService::execute(const std::string& commandLine)
 
 KeyListing MiniRedisService::listKeys(std::size_t limit) const
 {
-    std::vector<std::pair<std::string, std::string>> all;
-    {
-        const std::lock_guard lock(mutex_);
-        all = storage_.entries();
-    }
-    // Sorting and trimming work on the private copy, outside the lock.
+    // One engine call: a consistent snapshot. Sorting and trimming work on
+    // the private copy, outside the engine's lock.
+    std::vector<std::pair<std::string, std::string>> all = storage_.entries();
     KeyListing listing;
     listing.total = all.size();
     const std::size_t kept = std::min(limit, all.size());
@@ -52,11 +51,15 @@ Stats MiniRedisService::stats() const
 {
     Stats result;
     {
-        const std::lock_guard lock(mutex_);
-        result.keys = storage_.size();
-        const auto memory = storage_.memoryEstimate();
-        result.dataBytes = memory.dataBytes;
-        result.estimatedMemoryBytes = memory.estimatedBytes;
+        // One engine call, so all figures describe the same moment.
+        const auto engine = storage_.stats();
+        result.keys = engine.keys;
+        result.dataBytes = engine.dataBytes;
+        result.estimatedMemoryBytes = engine.memoryBytes;
+        result.maxMemoryBytes = engine.maxMemoryBytes;
+        result.expiringKeys = engine.expiringKeys;
+        result.expiredKeys = engine.expiredKeys;
+        result.evictedKeys = engine.evictedKeys;
     }
     result.processMemoryBytes = processMemoryBytes();
     return result;

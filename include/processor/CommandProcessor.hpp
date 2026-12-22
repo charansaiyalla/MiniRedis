@@ -30,6 +30,11 @@ struct CommandResult {
 // defensively (argument counts, empty keys) even though the Parser already
 // checks them, so a malformed Command yields an ERROR result instead of
 // undefined behaviour or an escaping exception.
+//
+// Thread safety: execute() may be called from several threads at once. The
+// processor holds no state besides the engine reference, and every command
+// is exactly one call into the (thread-safe) StorageEngine, so each command
+// is atomic.
 class CommandProcessor {
 public:
     // storage must outlive this processor; it is referenced, not owned.
@@ -38,6 +43,9 @@ public:
     [[nodiscard]] CommandResult execute(const miniredis::parser::Command& command);
 
 private:
+    // Runs a command that validate() accepted.
+    [[nodiscard]] CommandResult dispatch(const miniredis::parser::Command& command);
+
     miniredis::storage::StorageEngine& storage_;
 };
 

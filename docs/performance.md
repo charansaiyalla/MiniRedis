@@ -1,6 +1,6 @@
 # Performance
 
-This is a summary of the Phase 14 performance work. The numbers below come from the detailed reports, which contain the full data and methodology:
+This is a summary of the Phase 14 performance work. The numbers below come from the detailed reports, which contain the full data and methodology. **Steps 3–5 (TTL, LRU, locking) made storage operations slower;** sections 7 and 11 show the Phase 14 figures, and [Steps 3–5](#steps-35-ttl-lru-and-locking) summarises the re-measurement. The thread pool and the TCP server are measured in [Thread pool and TCP](#thread-pool-and-tcp).
 
 | Document | Content |
 |---|---|
@@ -10,6 +10,8 @@ This is a summary of the Phase 14 performance work. The numbers below come from 
 | [performance_analysis.md](performance_analysis.md) | Interpretation: scalability, memory, hashing |
 | [bottleneck_analysis.md](bottleneck_analysis.md) | Candidates, evidence, decisions |
 | [benchmark_results/comparison.md](benchmark_results/comparison.md) | Before/after results of the optimisations |
+| [benchmark_results/step3_5.md](benchmark_results/step3_5.md) | Cost of TTL, LRU and the engine lock; multithreaded throughput; memory per entry |
+| [benchmark_results/thread_pool_and_tcp.md](benchmark_results/thread_pool_and_tcp.md) | Thread pool overhead and scaling; TCP latency percentiles, throughput, saturation |
 
 All figures were measured on one machine: an Intel i5-13500H laptop with Windows 11, GCC 16.2 and a Release build (`-O3`). They show orders of magnitude and relative costs on that machine; other machines will give different absolute numbers.
 
@@ -85,7 +87,7 @@ The layers, measured in-process with short commands: parse ≈ 0.12 µs, execute
 
 ## 8. Memory observations
 
-- **About 110 bytes per entry for short keys and values** (since Step 2). That is an 88-byte hash node (the key, the value and the entry's 8-byte version number) plus about 23 bytes of bucket arrays. Each key or value longer than 15 bytes adds its own heap block. The operating system charges about 15–20% more because of heap overhead. Before Step 2 the node was 80 bytes and the total about 103 bytes; see [Step 2 memory re-measurement](#step-2-memory-re-measurement).
+- **About 159 bytes per entry for short keys and values since Steps 3–5** (see below); the rest of this point describes the Step 2 layout. **About 110 bytes per entry** in Step 2. That is an 88-byte hash node (the key, the value and the entry's 8-byte version number) plus about 23 bytes of bucket arrays. Each key or value longer than 15 bytes adds its own heap block. The operating system charges about 15–20% more because of heap overhead. Before Step 2 the node was 80 bytes and the total about 103 bytes; see [Step 2 memory re-measurement](#step-2-memory-re-measurement).
 - **Memory follows the peak, not the current size.** Deleted entries' memory stays with the C runtime heap for reuse, and `clear()` keeps the bucket array. After clearing 1,000,000 entries, the process still holds about 80–90 MiB.
 - **Rehashing.** The hash table rehashes 17 times on the way to 1,000,000 entries; the load factor stays between about 0.5 and 1.0. Rehashing costs about 35% of the total time needed to build a 1,000,000-entry store, plus occasional pauses of hundreds of milliseconds. This was measured on a mirror map with and without `reserve()`; `StorageEngine` has no `reserve`.
 
@@ -101,6 +103,49 @@ Step 2 stores an `Entry` (value plus a 64-bit version) instead of a bare value. 
 | medium (32/128) | 100,000 | 269.3 | 277.3 | +8.0 |
 
 The increase is exactly the 8 bytes of the version field, as expected: the mirror-map insert after `reserve(N)` now requests 88 bytes per entry instead of 80. Allocations per entry are unchanged (1 for short, 3 for medium). Process private bytes vary between runs by more than 8 bytes per entry, so they are not used for this comparison.
+
+### Steps 3–5: TTL, LRU and locking
+
+Full data: [benchmark_results/step3_5.md](benchmark_results/step3_5.md) (`miniredis_concurrency_bench` and the memory section of `miniredis_bench`, Release, same machine).
+
+| Profile | Entries | Requested bytes per entry, Step 2 | Steps 3–5 | Change |
+|---|---:|---:|---:|---:|
+| short (8/8) | 1,000,000 | 110.8 | 158.8 | +48.0 |
+| short (8/8) | 100,000 | 115.3 | 163.3 | +48.0 |
+| medium (32/128) | 1,000,000 | 272.8 | 320.8 | +48.0 |
+| medium (32/128) | 100,000 | 277.3 | 325.3 | +48.0 |
+
+- **Memory:** +48 bytes and one more allocation per entry, matching the model: a 24-byte LRU list node, 16 bytes for the optional expiry-index position and 8 for the LRU position. A key with a TTL adds a 48-byte index node.
+- **Single-threaded speed** (same benchmark source compiled against each engine): GET on hits fell from about 9 M to about 3.2–3.5 M operations/s with TTL and LRU bookkeeping (Step 4), and to about 2.7–3.0 M with the lock (Step 5); INCR on one key from about 44 M to 13 M and then 10.5 M. The lock itself costs about 15–20%; TTL checks and LRU updates cost more.
+- **Several threads:** with one lock per engine, 2, 4 or 8 threads together reach about the same or lower throughput than one thread (INCR on one key: about half). No lost updates were seen.
+- **Not re-measured:** the latency tables (sections 7 and 11) and the executable throughput; they describe the Phase 14 engine.
+
+### Thread pool and TCP
+
+Full data: [benchmark_results/thread_pool_and_tcp.md](benchmark_results/thread_pool_and_tcp.md). The programs are `miniredis_threadpool_bench` and `miniredis_tcp_bench` (Release, same machine; TCP over 127.0.0.1, with server and clients in one process).
+
+| Measurement | Result |
+|---|---|
+| `ThreadPool::submit` | about 0.7 µs per task |
+| Pool, ≈ 100 µs tasks, 1 → 16 workers | 8.1k → 81.8k tasks/s (10×) |
+| Pool, ≈ 5 µs tasks | peaks at 4 workers (about 232k/s); one producer and one queue lock limit it |
+| Pool, queue capacity 1 vs 1024 (4 workers) | 73k vs 156k tasks/s |
+| Service call without network | 0.2 µs per command |
+| TCP, one client, request/response | 37 µs average, P99 84 µs, about 27k/s |
+| TCP, one client, 100 pipelined `GET`s | about 1.15M/s |
+| TCP, 8 clients (16 workers) | about 70k/s, P99 0.23 ms |
+| TCP, 16 clients, 1 vs 16 workers | 84k vs 52k/s |
+| TCP, 8 busy clients beside 1000 idle connections | about 8k/s |
+| Connect + first reply | 0.15 ms median |
+
+Interpretation:
+- A TCP request costs about 180 times the command itself. The time goes into system calls and two thread hand-offs, not into the database.
+- Pipelining recovers most of it.
+- The single I/O thread is the throughput ceiling.
+- More workers only add context switches for sub-microsecond commands.
+- `poll()` makes every wake-up proportional to the number of open connections.
+
+The last three are trade-offs of the chosen design ([design_decisions.md](design_decisions.md#tcp-one-io-thread-plus-the-worker-pool)); `epoll`/IOCP and several I/O threads are listed as future work.
 
 ## 9. Bottlenecks identified
 
@@ -151,4 +196,4 @@ The remaining I/O cost is mostly the per-prompt flush (one write per command). T
 - **Noise.** Two identical baseline runs differed by a median of 6.5% per row, and up to 40% in individual rows. Relinking a binary moved unchanged code by up to ±50% in single rows. Timing changes are therefore only claimed when they are consistent across interleaved rounds in both run orders. Allocation counts are exact and are the most reliable evidence.
 - **Timer resolution.** 100 ns. Sub-nanosecond results (such as `size()`) mean "negligible", not a precise value.
 - **Process memory figures** include the benchmark's own data and allocator caching. They are coarse; requested bytes per entry are the precise figure.
-- **Not measured:** multi-threaded use (MiniRedis is single-threaded), network latency (there is no network), and other compilers or operating systems.
+- **Not measured:** network latency of the HTTP server; the TCP server over a real network (only loopback, with clients on the same machine competing for the same cores); other compilers or operating systems. Multithreaded throughput of the engine was measured in Steps 3–5 ([step3_5.md](benchmark_results/step3_5.md)), and of the TCP server in [thread_pool_and_tcp.md](benchmark_results/thread_pool_and_tcp.md).

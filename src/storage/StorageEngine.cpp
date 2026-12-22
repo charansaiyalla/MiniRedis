@@ -1,9 +1,13 @@
 #include "storage/StorageEngine.hpp"
 
+#include <algorithm>
 #include <charconv>
+#include <cmath>
+#include <iterator>
 #include <limits>
-#include <stdexcept>
+#include <string_view>
 #include <system_error>
+#include <unordered_map>
 
 namespace miniredis::storage {
 
@@ -45,135 +49,759 @@ std::optional<std::int64_t> checkedAdd(std::int64_t current, std::int64_t delta)
     return current + delta;
 }
 
+std::string memoryLimitMessage(std::size_t limit, std::size_t needed)
+{
+    return "StorageEngine: write needs an estimated " + std::to_string(needed) +
+           " bytes, more than the memory limit of " + std::to_string(limit) + " bytes";
+}
+
 } // namespace
+
+MemoryLimitError::MemoryLimitError(std::size_t limit, std::size_t needed)
+    : std::runtime_error(memoryLimitMessage(limit, needed)), limit_(limit), needed_(needed)
+{
+}
+
+// --- Construction, copying and moving ---------------------------------------
+
+StorageEngine::StorageEngine() : StorageEngine(TimeSource(&Clock::now)) {}
+
+StorageEngine::StorageEngine(TimeSource now) : now_(std::move(now))
+{
+    if (!now_) {
+        throw std::invalid_argument("StorageEngine: time source must not be empty");
+    }
+}
+
+// Copying and moving lock the source, which other threads may be using. The
+// object under construction cannot be shared yet, so it needs no lock.
+// Assignment builds the new contents in a local engine first (locking only
+// the source), then swaps them in under this engine's lock: the two locks
+// are never held together, so there is no lock order to get wrong.
+StorageEngine::StorageEngine(const StorageEngine& other)
+{
+    const std::lock_guard lock(other.mutex_);
+    now_ = other.now_;
+    copyFrom(other);
+}
+
+StorageEngine& StorageEngine::operator=(const StorageEngine& other)
+{
+    if (this != &other) {
+        // Copy first, then swap: if copying throws, *this is unchanged.
+        StorageEngine copy(other);
+        const std::lock_guard lock(mutex_);
+        swapState(copy);
+    }
+    return *this;
+}
+
+// Moves swap the containers rather than move-constructing them: swap is
+// guaranteed to keep iterators and pointers valid, and the entries, the
+// expiry index and the recency list hold exactly those into each other.
+StorageEngine::StorageEngine(StorageEngine&& other)
+{
+    const std::lock_guard lock(other.mutex_);
+    now_ = other.now_;
+    swapState(other);
+    other.now_ = now_; // the moved-from engine keeps a working clock
+}
+
+StorageEngine& StorageEngine::operator=(StorageEngine&& other)
+{
+    if (this != &other) {
+        StorageEngine taken(std::move(other));
+        const std::lock_guard lock(mutex_);
+        swapState(taken);
+    }
+    return *this;
+}
+
+void StorageEngine::swapState(StorageEngine& other) noexcept
+{
+    std::swap(now_, other.now_);
+    data_.swap(other.data_);
+    expiries_.swap(other.expiries_);
+    recency_.swap(other.recency_);
+    std::swap(usedBytes_, other.usedBytes_);
+    std::swap(dataBytes_, other.dataBytes_);
+    std::swap(expiredKeys_, other.expiredKeys_);
+    std::swap(evictedKeys_, other.evictedKeys_);
+    std::swap(maxMemory_, other.maxMemory_);
+    std::swap(lastVersion_, other.lastVersion_);
+}
+
+void StorageEngine::copyFrom(const StorageEngine& other)
+{
+    // The containers cannot simply be copied: entries, the expiry index and
+    // the recency list point at each other, and copies would point into
+    // other's containers. Rebuild them, least recently used first, so the
+    // copy has the same recency order.
+    data_.reserve(other.data_.size());
+    for (auto r = other.recency_.rbegin(); r != other.recency_.rend(); ++r) {
+        const auto& source = *entryIn(other.data_, *r);
+        const auto it = insertEntry(source.first, source.second.value);
+        it->second.version = source.second.version;
+        if (source.second.expiry) {
+            setExpiry(it, (*source.second.expiry)->first);
+        }
+    }
+    expiredKeys_ = other.expiredKeys_;
+    evictedKeys_ = other.evictedKeys_;
+    maxMemory_ = other.maxMemory_;
+    lastVersion_ = other.lastVersion_;
+}
+
+// --- Memory model ------------------------------------------------------------
+//
+// A model of libstdc++'s node-based containers on the current platform:
+//   - unordered_map node: next pointer + key/Entry pair + cached hash code;
+//   - list node: previous and next pointers + the key pointer;
+//   - multimap (red-black tree) node: colour, parent, left and right (four
+//     words) + the time/key-pointer pair;
+//   - a string longer than its inline buffer owns a heap block of length + 1.
+// Lengths, not capacities, are used so the figure for an entry can be
+// computed before the entry exists (to plan evictions) and is the same when
+// it is added and when it is removed.
+
+std::size_t StorageEngine::stringHeapBytes(std::size_t length)
+{
+    static const std::size_t inlineCapacity = std::string().capacity();
+    return length > inlineCapacity ? length + 1 : 0;
+}
+
+std::size_t StorageEngine::entryBytes(std::size_t keyLength, std::size_t valueLength, bool expires)
+{
+    constexpr std::size_t kMapNodeBytes =
+        sizeof(void*) + sizeof(std::pair<const std::string, Entry>) + sizeof(std::size_t);
+    constexpr std::size_t kRecencyNodeBytes = 2 * sizeof(void*) + sizeof(const std::string*);
+    constexpr std::size_t kExpiryNodeBytes = 4 * sizeof(void*) + sizeof(ExpiryIndex::value_type);
+    return kMapNodeBytes + kRecencyNodeBytes + stringHeapBytes(keyLength) + stringHeapBytes(valueLength) +
+           (expires ? kExpiryNodeBytes : 0);
+}
+
+std::size_t StorageEngine::entryBytes(const Map::value_type& entry)
+{
+    return entryBytes(entry.first.size(), entry.second.value.size(), entry.second.expiry.has_value());
+}
+
+std::size_t StorageEngine::bucketBytes() const
+{
+    // One pointer per bucket. The array exists (and is kept after clear())
+    // even when the map is empty.
+    return data_.bucket_count() * sizeof(void*);
+}
+
+std::size_t StorageEngine::currentUsage() const
+{
+    return usedBytes_ + bucketBytes();
+}
+
+void StorageEngine::account(const Map::value_type& entry) const
+{
+    usedBytes_ += entryBytes(entry);
+    dataBytes_ += entry.first.size() + entry.second.value.size();
+}
+
+void StorageEngine::unaccount(const Map::value_type& entry) const
+{
+    usedBytes_ -= entryBytes(entry);
+    dataBytes_ -= entry.first.size() + entry.second.value.size();
+}
+
+// --- Lookup, removal and expiry ---------------------------------------------
+
+StorageEngine::Map::iterator StorageEngine::entryIn(Map& map, const std::string* key)
+{
+    // Every pointer in the recency list and the expiry index names a stored
+    // key (verifyIntegrity checks this), so the lookup cannot miss. If that
+    // invariant were ever broken, fail loudly instead of using end().
+    const auto it = map.find(*key);
+    if (it == map.end()) {
+        throw std::logic_error("StorageEngine: index refers to a missing key");
+    }
+    return it;
+}
+
+bool StorageEngine::isExpired(const Entry& entry, TimePoint now)
+{
+    // A key expires at its expiry time exactly, not one tick later.
+    return entry.expiry && (*entry.expiry)->first <= now;
+}
+
+void StorageEngine::requireValidTtl(std::chrono::milliseconds ttl)
+{
+    if (ttl <= std::chrono::milliseconds::zero() || ttl > kMaxTtl) {
+        throw std::invalid_argument("StorageEngine: ttl must be positive and at most kMaxTtl");
+    }
+}
+
+StorageEngine::Map::iterator StorageEngine::findLive(const std::string& key, TimePoint now) const
+{
+    const auto it = data_.find(key);
+    if (it != data_.end() && isExpired(it->second, now)) {
+        eraseEntry(it);
+        ++expiredKeys_;
+        return data_.end();
+    }
+    return it;
+}
+
+void StorageEngine::eraseEntry(Map::iterator it) const
+{
+    unaccount(*it);
+    if (it->second.expiry) {
+        expiries_.erase(*it->second.expiry);
+    }
+    recency_.erase(it->second.recency);
+    data_.erase(it);
+}
+
+std::size_t StorageEngine::reclaimExpired(TimePoint now, std::size_t maxKeys) const
+{
+    // The index is ordered by expiry time, so the expired keys are exactly a
+    // prefix of it: no scanning of live keys.
+    std::size_t removed = 0;
+    while (removed < maxKeys && !expiries_.empty() && expiries_.begin()->first <= now) {
+        eraseEntry(entryIn(data_, expiries_.begin()->second));
+        ++expiredKeys_;
+        ++removed;
+    }
+    return removed;
+}
+
+std::size_t StorageEngine::pendingExpiredCount(TimePoint now) const
+{
+    std::size_t count = 0;
+    for (auto it = expiries_.begin(); it != expiries_.end() && it->first <= now; ++it) {
+        ++count;
+    }
+    return count;
+}
+
+std::size_t StorageEngine::pendingExpiredDataBytes(TimePoint now) const
+{
+    std::size_t bytes = 0;
+    for (auto it = expiries_.begin(); it != expiries_.end() && it->first <= now; ++it) {
+        bytes += it->second->size() + entryIn(data_, it->second)->second.value.size();
+    }
+    return bytes;
+}
+
+void StorageEngine::setExpiry(Map::iterator it, TimePoint expiresAt)
+{
+    // Allocate the new index node first: if that throws, nothing changed.
+    const auto position = expiries_.emplace(expiresAt, &it->first);
+    unaccount(*it);
+    if (it->second.expiry) {
+        expiries_.erase(*it->second.expiry);
+    }
+    it->second.expiry = position;
+    account(*it);
+}
+
+void StorageEngine::clearExpiry(Map::iterator it) const
+{
+    if (it->second.expiry) {
+        unaccount(*it);
+        expiries_.erase(*it->second.expiry);
+        it->second.expiry.reset();
+        account(*it);
+    }
+}
+
+// --- Recency and eviction ----------------------------------------------------
+
+void StorageEngine::touch(Map::iterator it) const
+{
+    // splice relinks the node: O(1), no allocation, the iterator stays valid.
+    recency_.splice(recency_.begin(), recency_, it->second.recency);
+}
+
+template <typename Done, typename IsWritten>
+void StorageEngine::evictUntil(Done done, IsWritten isWritten)
+{
+    // Walk from the least recently used end. pos is the oldest node known to
+    // be written by the current operation (or end()); the candidate is the
+    // node just before it, so skipped nodes are never visited twice.
+    auto pos = recency_.end();
+    while (!done() && pos != recency_.begin()) {
+        const auto candidate = std::prev(pos);
+        if (isWritten(**candidate)) {
+            pos = candidate;
+            continue;
+        }
+        eraseEntry(entryIn(data_, *candidate));
+        ++evictedKeys_;
+    }
+}
+
+void StorageEngine::growForNewKeys(std::size_t newKeys)
+{
+    if (!maxMemory_ || newKeys == 0) {
+        return;
+    }
+    // The standard guarantees that inserting does not rehash while
+    // size() <= max_load_factor() * bucket_count() (for a non-empty table).
+    // libstdc++'s initial single bucket is replaced on the first insert, so
+    // it counts as no capacity at all.
+    const std::size_t buckets = data_.bucket_count();
+    const std::size_t capacity =
+        buckets <= 1 ? 0
+                     : static_cast<std::size_t>(std::floor(static_cast<double>(data_.max_load_factor()) *
+                                                           static_cast<double>(buckets)));
+    const std::size_t target = data_.size() + newKeys;
+    if (target > capacity) {
+        // Double like the table's own growth, so rehashing stays amortised.
+        data_.reserve(std::max(target, 2 * capacity));
+    }
+}
+
+template <typename IsWritten>
+void StorageEngine::makeRoom(std::size_t added, std::size_t freed, TimePoint now, IsWritten isWritten)
+{
+    if (!maxMemory_) {
+        return;
+    }
+    const std::size_t limit = *maxMemory_;
+    // freed is the cost of entries the write replaces; they are stored and
+    // never evicted here, so usedBytes_ >= freed throughout.
+    const auto fits = [&] { return usedBytes_ - freed + bucketBytes() + added <= limit; };
+    if (fits()) {
+        return;
+    }
+    // With every other key gone, only the bucket array and the write's own
+    // entries would be left. If even that is too much, refuse before
+    // evicting anything, so a failed write leaves the data as it was.
+    const std::size_t needed = bucketBytes() + added;
+    if (needed > limit) {
+        throw MemoryLimitError(limit, needed);
+    }
+    // Expired keys are already invisible, so removing them costs nothing.
+    while (!fits() && reclaimExpired(now, 1) == 1) {
+    }
+    evictUntil(fits, isWritten);
+}
+
+template <typename IsWritten> void StorageEngine::trimToLimit(TimePoint now, IsWritten isWritten)
+{
+    if (!maxMemory_) {
+        return;
+    }
+    const auto fits = [this] { return currentUsage() <= *maxMemory_; };
+    while (!fits() && reclaimExpired(now, 1) == 1) {
+    }
+    evictUntil(fits, isWritten);
+}
+
+// --- Write helpers -----------------------------------------------------------
+
+StorageEngine::Map::iterator StorageEngine::insertEntry(const std::string& key, std::string value)
+{
+    // Strong guarantee: the recency node is allocated first and removed again
+    // if the map insertion throws.
+    recency_.push_front(nullptr);
+    Map::iterator it;
+    try {
+        it = data_.emplace(key, Entry{std::move(value), 0, std::nullopt, recency_.begin()}).first;
+    } catch (...) {
+        recency_.pop_front();
+        throw;
+    }
+    recency_.front() = &it->first;
+    // The version is taken only once nothing can fail any more, so a failed
+    // write never uses one.
+    it->second.version = nextVersion();
+    account(*it);
+    return it;
+}
+
+StorageEngine::Map::iterator StorageEngine::writeValue(const std::string& key, const std::string& value)
+{
+    auto it = data_.find(key);
+    if (it == data_.end()) {
+        return insertEntry(key, value);
+    }
+    std::string copy = value; // may throw; nothing has changed yet
+    unaccount(*it);
+    if (it->second.expiry) {
+        expiries_.erase(*it->second.expiry);
+        it->second.expiry.reset();
+    }
+    it->second.value.swap(copy);
+    it->second.version = nextVersion();
+    account(*it);
+    touch(it);
+    return it;
+}
+
+// --- Public operations -------------------------------------------------------
 
 void StorageEngine::set(const std::string& key, const std::string& value)
 {
+    const std::lock_guard lock(mutex_);
     requireValidKey(key);
-    // insert_or_assign covers both insert and update with a single lookup.
-    data_.insert_or_assign(key, Entry{value, nextVersion()});
+    const TimePoint current = now();
+    reclaimExpired(current, kExpireBatchPerWrite);
+    const auto existing = findLive(key, current);
+    const bool isNew = existing == data_.end();
+    const std::size_t freed = isNew ? 0 : entryBytes(*existing);
+    const auto isWritten = [&key](const std::string& candidate) { return candidate == key; };
+    growForNewKeys(isNew ? 1 : 0); // may rehash: existing is not used below
+    makeRoom(entryBytes(key.size(), value.size(), false), freed, current, isWritten);
+    writeValue(key, value);
+    trimToLimit(current, isWritten);
+}
+
+void StorageEngine::set(const std::string& key, const std::string& value, std::chrono::milliseconds ttl)
+{
+    const std::lock_guard lock(mutex_);
+    requireValidKey(key);
+    requireValidTtl(ttl);
+    const TimePoint current = now();
+    reclaimExpired(current, kExpireBatchPerWrite);
+    const auto existing = findLive(key, current);
+    const bool isNew = existing == data_.end();
+    const std::size_t freed = isNew ? 0 : entryBytes(*existing);
+    const auto isWritten = [&key](const std::string& candidate) { return candidate == key; };
+    growForNewKeys(isNew ? 1 : 0); // may rehash: existing is not used below
+    makeRoom(entryBytes(key.size(), value.size(), true), freed, current, isWritten);
+    // The expiry node is allocated before the value is written, so an
+    // allocation failure cannot leave the new value without its TTL.
+    const auto position = expiries_.emplace(current + ttl, nullptr);
+    Map::iterator it;
+    try {
+        it = writeValue(key, value);
+    } catch (...) {
+        expiries_.erase(position);
+        throw;
+    }
+    unaccount(*it);
+    position->second = &it->first;
+    it->second.expiry = position;
+    account(*it);
+    trimToLimit(current, isWritten);
 }
 
 void StorageEngine::setMany(const std::vector<std::pair<std::string, std::string>>& pairs)
 {
+    const std::lock_guard lock(mutex_);
     // Validate everything first, so a bad key never leaves a partial write.
     for (const auto& pair : pairs) {
         requireValidKey(pair.first);
     }
-    for (const auto& [key, value] : pairs) {
-        data_.insert_or_assign(key, Entry{value, nextVersion()});
+    if (pairs.empty()) {
+        return;
     }
+    const TimePoint current = now();
+    reclaimExpired(current, kExpireBatchPerWrite);
+
+    // Plan the whole batch before touching anything: each distinct key ends
+    // up with its last value, replacing its current entry if it has one.
+    std::unordered_map<std::string_view, std::size_t> finalLength;
+    finalLength.reserve(pairs.size());
+    for (const auto& [key, value] : pairs) {
+        finalLength.insert_or_assign(std::string_view(key), value.size());
+    }
+    std::size_t added = 0;
+    std::size_t freed = 0;
+    std::size_t newKeys = 0;
+    for (const auto& [key, length] : finalLength) {
+        added += entryBytes(key.size(), length, false);
+        if (const auto it = findLive(std::string(key), current); it != data_.end()) {
+            freed += entryBytes(*it);
+        } else {
+            ++newKeys;
+        }
+    }
+    const auto isWritten = [&finalLength](const std::string& candidate) {
+        return finalLength.contains(std::string_view(candidate));
+    };
+    growForNewKeys(newKeys);
+    makeRoom(added, freed, current, isWritten);
+
+    // Pair by pair, as before: every pair gets its own version and the last
+    // pair becomes the most recently used key.
+    for (const auto& [key, value] : pairs) {
+        writeValue(key, value);
+    }
+    trimToLimit(current, isWritten);
 }
 
 std::optional<std::string> StorageEngine::get(const std::string& key) const
 {
+    const std::lock_guard lock(mutex_);
     requireValidKey(key);
     // Return by value (a copy): handing out a reference or pointer into the
     // map would dangle after a later set/remove/clear.
-    if (const auto it = data_.find(key); it != data_.end()) {
+    if (const auto it = findLive(key, now()); it != data_.end()) {
+        touch(it);
         return it->second.value;
     }
     return std::nullopt;
 }
 
+std::vector<std::optional<std::string>> StorageEngine::getMany(const std::vector<std::string>& keys) const
+{
+    for (const std::string& key : keys) {
+        requireValidKey(key);
+    }
+    const std::lock_guard lock(mutex_);
+    const TimePoint current = now();
+    std::vector<std::optional<std::string>> values;
+    values.reserve(keys.size());
+    for (const std::string& key : keys) {
+        if (const auto it = findLive(key, current); it != data_.end()) {
+            touch(it);
+            values.emplace_back(it->second.value);
+        } else {
+            values.emplace_back(std::nullopt);
+        }
+    }
+    return values;
+}
+
 IncrementResult StorageEngine::incrementBy(const std::string& key, std::int64_t delta)
 {
+    const std::lock_guard lock(mutex_);
     requireValidKey(key);
-    const auto it = data_.find(key);
+    const TimePoint current = now();
+    reclaimExpired(current, kExpireBatchPerWrite);
+    const auto it = findLive(key, current);
 
-    std::int64_t current = 0; // a missing key counts as 0
+    std::int64_t value = 0; // a missing key counts as 0
     if (it != data_.end()) {
         const std::optional<std::int64_t> parsed = parseInt64(it->second.value);
         if (!parsed) {
             return IncrementError::NotAnInteger;
         }
-        current = *parsed;
+        value = *parsed;
     }
 
-    const std::optional<std::int64_t> updated = checkedAdd(current, delta);
+    const std::optional<std::int64_t> updated = checkedAdd(value, delta);
     if (!updated) {
         return IncrementError::Overflow;
     }
 
     // Only now is anything written: both failure paths above leave the store
-    // (and the version counter) untouched.
+    // (and the version counter) untouched. An existing key keeps its expiry.
     std::string text = std::to_string(*updated);
-    if (it != data_.end()) {
-        it->second.value = std::move(text);
-        it->second.version = nextVersion();
-    } else {
-        data_.emplace(key, Entry{std::move(text), nextVersion()});
+    const bool exists = it != data_.end();
+    const auto isWritten = [&key](const std::string& candidate) { return candidate == key; };
+    if (!exists) {
+        growForNewKeys(1); // may rehash; it is only used when the key exists
     }
+    makeRoom(entryBytes(key.size(), text.size(), exists && it->second.expiry.has_value()),
+             exists ? entryBytes(*it) : 0, current, isWritten);
+    if (exists) {
+        // makeRoom evicts other keys only, so it is still valid.
+        unaccount(*it);
+        it->second.value.swap(text);
+        it->second.version = nextVersion();
+        account(*it);
+        touch(it);
+    } else {
+        insertEntry(key, std::move(text));
+    }
+    trimToLimit(current, isWritten);
     return *updated;
 }
 
 bool StorageEngine::remove(const std::string& key)
 {
+    const std::lock_guard lock(mutex_);
     requireValidKey(key);
-    return data_.erase(key) > 0;
+    const TimePoint current = now();
+    reclaimExpired(current, kExpireBatchPerWrite);
+    const auto it = findLive(key, current);
+    if (it == data_.end()) {
+        return false;
+    }
+    eraseEntry(it);
+    return true;
 }
 
 bool StorageEngine::exists(const std::string& key) const
 {
+    const std::lock_guard lock(mutex_);
     requireValidKey(key);
-    return data_.contains(key);
+    return findLive(key, now()) != data_.end();
 }
 
 std::optional<std::uint64_t> StorageEngine::version(const std::string& key) const
 {
+    const std::lock_guard lock(mutex_);
     requireValidKey(key);
-    if (const auto it = data_.find(key); it != data_.end()) {
+    if (const auto it = findLive(key, now()); it != data_.end()) {
         return it->second.version;
     }
     return std::nullopt;
 }
 
+bool StorageEngine::expire(const std::string& key, std::chrono::milliseconds ttl)
+{
+    const std::lock_guard lock(mutex_);
+    requireValidKey(key);
+    requireValidTtl(ttl);
+    const TimePoint current = now();
+    reclaimExpired(current, kExpireBatchPerWrite);
+    const auto it = findLive(key, current);
+    if (it == data_.end()) {
+        return false;
+    }
+    // Metadata only: the value, its version and its recency stay as they
+    // are. An expiry record adds memory, so it is planned like a write.
+    const auto isWritten = [&key](const std::string& candidate) { return candidate == key; };
+    makeRoom(entryBytes(key.size(), it->second.value.size(), true), entryBytes(*it), current, isWritten);
+    setExpiry(it, current + ttl);
+    trimToLimit(current, isWritten);
+    return true;
+}
+
+TtlInfo StorageEngine::ttl(const std::string& key) const
+{
+    const std::lock_guard lock(mutex_);
+    requireValidKey(key);
+    const TimePoint current = now();
+    const auto it = findLive(key, current);
+    if (it == data_.end()) {
+        return {TtlStatus::Missing, {}};
+    }
+    if (!it->second.expiry) {
+        return {TtlStatus::NoExpiry, {}};
+    }
+    // findLive removed the key if its time was up, so this is positive.
+    return {TtlStatus::Expiring, (*it->second.expiry)->first - current};
+}
+
+bool StorageEngine::persist(const std::string& key)
+{
+    const std::lock_guard lock(mutex_);
+    requireValidKey(key);
+    const TimePoint current = now();
+    reclaimExpired(current, kExpireBatchPerWrite);
+    const auto it = findLive(key, current);
+    if (it == data_.end() || !it->second.expiry) {
+        return false;
+    }
+    clearExpiry(it);
+    return true;
+}
+
+std::size_t StorageEngine::removeExpired(std::size_t maxKeys)
+{
+    const std::lock_guard lock(mutex_);
+    return reclaimExpired(now(), maxKeys);
+}
+
 std::size_t StorageEngine::size() const
 {
-    return data_.size();
+    const std::lock_guard lock(mutex_);
+    return data_.size() - pendingExpiredCount(now());
 }
 
 void StorageEngine::clear()
 {
+    const std::lock_guard lock(mutex_);
     // lastVersion_ is deliberately kept, so versions are never reused.
+    // Cleared keys were deleted, not expired or evicted, so those counters
+    // are kept too, as is the memory limit.
+    expiries_.clear();
+    recency_.clear();
     data_.clear();
+    usedBytes_ = 0;
+    dataBytes_ = 0;
 }
 
 std::vector<std::pair<std::string, std::string>> StorageEngine::entries() const
 {
+    const std::lock_guard lock(mutex_);
     // Copies, never references: a reference into the map would dangle after a
     // later set/remove/clear or a rehash.
+    const TimePoint current = now();
     std::vector<std::pair<std::string, std::string>> result;
     result.reserve(data_.size());
     for (const auto& [key, entry] : data_) {
-        result.emplace_back(key, entry.value);
+        if (!isExpired(entry, current)) {
+            result.emplace_back(key, entry.value);
+        }
     }
     return result;
 }
 
+void StorageEngine::setMaxMemory(std::optional<std::size_t> bytes)
+{
+    const std::lock_guard lock(mutex_);
+    if (bytes && *bytes == 0) {
+        throw std::invalid_argument("StorageEngine: memory limit must be positive (use nullopt for no limit)");
+    }
+    maxMemory_ = bytes;
+    trimToLimit(now(), [](const std::string&) { return false; });
+}
+
+std::optional<std::size_t> StorageEngine::maxMemory() const
+{
+    const std::lock_guard lock(mutex_);
+    return maxMemory_;
+}
+
+std::size_t StorageEngine::memoryUsage() const
+{
+    const std::lock_guard lock(mutex_);
+    return currentUsage();
+}
+
 StorageEngine::MemoryEstimate StorageEngine::memoryEstimate() const
 {
-    // Model of a node-based std::unordered_map (libstdc++ layout): each entry
-    // is one heap node holding a next pointer, the key/Entry pair and a
-    // cached hash code. Other standard libraries differ slightly.
-    constexpr std::size_t kNodeBytes =
-        sizeof(void*) + sizeof(std::pair<const std::string, Entry>) + sizeof(std::size_t);
-    // A default-constructed string's capacity is its inline (small-string)
-    // capacity; longer strings own a separate heap block of capacity + 1.
-    const std::size_t inlineCapacity = std::string().capacity();
-    const auto heapBytes = [inlineCapacity](const std::string& text) -> std::size_t {
-        return text.capacity() > inlineCapacity ? text.capacity() + 1 : 0;
-    };
+    const std::lock_guard lock(mutex_);
+    return {dataBytes_ - pendingExpiredDataBytes(now()), currentUsage()};
+}
 
-    MemoryEstimate estimate;
-    for (const auto& [key, entry] : data_) {
-        estimate.dataBytes += key.size() + entry.value.size();
-        estimate.estimatedBytes += kNodeBytes + heapBytes(key) + heapBytes(entry.value);
+StorageEngine::Stats StorageEngine::stats() const
+{
+    const std::lock_guard lock(mutex_);
+    const TimePoint current = now();
+    const std::size_t pending = pendingExpiredCount(current);
+    Stats result;
+    result.keys = data_.size() - pending;
+    result.expiringKeys = expiries_.size() - pending;
+    result.expiredKeys = expiredKeys_;
+    result.evictedKeys = evictedKeys_;
+    result.dataBytes = dataBytes_ - pendingExpiredDataBytes(current);
+    result.memoryBytes = currentUsage();
+    result.maxMemoryBytes = maxMemory_;
+    return result;
+}
+
+bool StorageEngine::verifyIntegrity() const
+{
+    const std::lock_guard lock(mutex_);
+    if (recency_.size() != data_.size()) {
+        return false;
     }
-    // The bucket array: one pointer per bucket. It exists (and is kept after
-    // clear()) even when the map is empty.
-    estimate.estimatedBytes += data_.bucket_count() * sizeof(void*);
-    return estimate;
+    std::size_t used = 0;
+    std::size_t data = 0;
+    std::size_t expiring = 0;
+    for (const auto& entry : data_) {
+        if (*entry.second.recency != &entry.first) {
+            return false;
+        }
+        if (entry.second.expiry) {
+            if ((*entry.second.expiry)->second != &entry.first) {
+                return false;
+            }
+            ++expiring;
+        }
+        used += entryBytes(entry);
+        data += entry.first.size() + entry.second.value.size();
+    }
+    for (const std::string* key : recency_) {
+        const auto it = data_.find(*key);
+        if (it == data_.end() || &it->first != key) {
+            return false;
+        }
+    }
+    return expiring == expiries_.size() && used == usedBytes_ && data == dataBytes_;
 }
 
 } // namespace miniredis::storage

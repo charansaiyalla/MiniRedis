@@ -1,7 +1,8 @@
 #pragma once
 
 #include <cstddef>
-#include <mutex>
+#include <cstdint>
+
 #include <optional>
 #include <string>
 #include <utility>
@@ -9,6 +10,7 @@
 
 #include "parser/Parser.hpp"
 #include "processor/CommandProcessor.hpp"
+#include "storage/ExpiryWorker.hpp"
 #include "storage/StorageEngine.hpp"
 
 namespace miniredis::server {
@@ -24,21 +26,35 @@ struct KeyListing {
 struct Stats {
     std::size_t keys = 0;
     std::size_t dataBytes = 0;            // exact sum of key and value lengths
-    std::size_t estimatedMemoryBytes = 0; // estimate, see StorageEngine::memoryEstimate
+    std::size_t estimatedMemoryBytes = 0; // estimate, see StorageEngine::memoryUsage
+    std::optional<std::size_t> maxMemoryBytes; // the engine's limit, if any
+    std::size_t expiringKeys = 0;         // keys with a TTL
+    std::uint64_t expiredKeys = 0;        // removed because their TTL ran out
+    std::uint64_t evictedKeys = 0;        // removed to stay within the limit
     std::optional<std::size_t> processMemoryBytes; // whole process, if the OS reports it
 };
 
 // Thread-safe front end to one MiniRedis engine, for servers with several
 // concurrent clients.
 //
-// Owns its StorageEngine, Parser and CommandProcessor, so every access to the
-// data goes through this class. Every public method takes one mutex for its
-// whole duration: commands from different threads run one at a time, in
-// some order, exactly as if they had been typed into the CLI one after
-// another. No I/O and no networking.
+// Owns its StorageEngine, Parser, CommandProcessor and an ExpiryWorker, so
+// every access to the data goes through this class. Shared by every front end
+// of one server process (the HTTP API and the TCP server), so they all see
+// the same data.
+//
+// Thread safety: every public method may be called from any number of
+// threads at once, without a lock of its own. The Parser is stateless, the
+// CommandProcessor holds nothing but its engine reference, and every command
+// is exactly one call into the thread-safe engine, so each command is atomic
+// and concurrent commands behave as if they ran one after another in some
+// order. No I/O and no networking.
 class MiniRedisService {
 public:
+    // An engine without a memory limit.
     MiniRedisService();
+    // An engine whose estimated memory usage is limited to maxMemoryBytes
+    // (nullopt = no limit); see StorageEngine::setMaxMemory.
+    explicit MiniRedisService(std::optional<std::size_t> maxMemoryBytes);
 
     MiniRedisService(const MiniRedisService&) = delete;
     MiniRedisService& operator=(const MiniRedisService&) = delete;
@@ -55,10 +71,12 @@ public:
     [[nodiscard]] Stats stats() const;
 
 private:
-    mutable std::mutex mutex_;
     miniredis::storage::StorageEngine storage_;
     miniredis::parser::Parser parser_;
     miniredis::processor::CommandProcessor processor_;
+    // Background active expiry for storage_. Declared last, so it is
+    // stopped before the members it uses are destroyed.
+    miniredis::storage::ExpiryWorker expiry_;
 };
 
 // Memory currently used by this process as reported by the operating system

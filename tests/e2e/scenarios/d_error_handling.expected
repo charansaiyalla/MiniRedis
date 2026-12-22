@@ -2,11 +2,11 @@ MiniRedis - In-Memory Key-Value Store
 Type HELP for available commands.
 miniredis> Error: Unknown command 'INVALID'. Type HELP for a list of commands.
 miniredis> Error: Wrong number of arguments for GET: expected 1, got 0. Usage: GET key
-miniredis> Error: SET requires a key and a value. Usage: SET key value
+miniredis> Error: SET requires a key and a value. Usage: SET key value [EX seconds]
 miniredis> 0
 miniredis> Error: Wrong number of arguments for SIZE: expected 0, got 1. Usage: SIZE
 miniredis> Available commands (command names are case-insensitive):
-  SET key value                    Store value under key, replacing any existing value.
+  SET key value [EX seconds]       Store value under key, replacing any value and TTL. EX sets a TTL.
   GET key                          Return the value stored under key, or (nil) if missing.
   DELETE key                       Remove key. Returns 1 if it was removed, 0 if missing.
   EXISTS key                       Returns 1 if key exists, 0 otherwise.
@@ -14,6 +14,9 @@ miniredis> Available commands (command names are case-insensitive):
   MGET key [key ...]               Return one numbered line per key: its value, or (nil) if missing.
   INCR key                         Add 1 to the integer stored under key (missing counts as 0).
   DECR key                         Subtract 1 from the integer stored under key (missing counts as 0).
+  EXPIRE key seconds               Make key expire after seconds. Returns 1, or 0 if key is missing.
+  TTL key                          Seconds left before key expires (rounded up); -1 no TTL, -2 missing.
+  PERSIST key                      Remove the TTL of key. Returns 1 if one was removed, 0 otherwise.
   SIZE                             Return the number of stored keys.
   DBSIZE                           Same as SIZE.
   CLEAR                            Remove all keys.

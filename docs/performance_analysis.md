@@ -1,5 +1,7 @@
 # Performance analysis (Phase 14, Step 14.7)
 
+> Historical record of the Phase 14 engine (no TTL, LRU or lock). Steps 3–5 added per-operation bookkeeping and a mutex; their cost is measured in [benchmark_results/step3_5.md](benchmark_results/step3_5.md). The thread pool and TCP server came later. Their analysis (overhead per task, the I/O thread as the throughput ceiling, the O(n) cost of `poll()`) is in [benchmark_results/thread_pool_and_tcp.md](benchmark_results/thread_pool_and_tcp.md) and [performance.md](performance.md#thread-pool-and-tcp). Nothing in this document changes: the TCP layer does not touch the engine's code paths.
+
 This document interprets the baseline in [benchmark_results/baseline.md](benchmark_results/baseline.md). The numbers quoted here are medians from baseline run 1, with run 2 in brackets where the two differ noticeably. Read [baseline.md](benchmark_results/baseline.md#reading-these-numbers) first: two identical runs differ by a median of 6.5% per row and by up to 40% in a few rows. Differences below that level are not interpreted.
 
 Platform: GCC 16.2 / libstdc++ on Windows 11, Intel i5-13500H laptop. libstdc++'s `std::unordered_map` is a node-based, separately chained hash table. Each entry is a heap-allocated node, and lookups follow a pointer from the bucket array to the node chain.

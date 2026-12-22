@@ -65,7 +65,7 @@ cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
 | Setting | Default | Effect |
 |---|---|---|
 | `CMAKE_BUILD_TYPE` | `Debug` (set by the project when empty) | `Debug`: no optimisation, with debug info. `Release`: `-O3 -DNDEBUG` with GCC. |
-| `MINIREDIS_BUILD_BENCHMARKS` | `ON` | Builds the `miniredis_bench` executable from `benchmarks/`. Turn it off with `-DMINIREDIS_BUILD_BENCHMARKS=OFF` to skip it. It is never part of the test suite. |
+| `MINIREDIS_BUILD_BENCHMARKS` | `ON` | Builds the `miniredis_bench`, `miniredis_concurrency_bench`, `miniredis_threadpool_bench` and `miniredis_tcp_bench` executables from `benchmarks/`. Turn it off with `-DMINIREDIS_BUILD_BENCHMARKS=OFF` to skip it. It is never part of the test suite. |
 | `MINIREDIS_BUILD_SERVER` | `OFF` | Builds `MiniRedisServer`, the HTTP API for the web GUI, and its `HttpApi` test. Configuring downloads two header-only libraries, so it needs internet access the first time. See [Web GUI and HTTP server](#web-gui-and-http-server). |
 
 The C++ standard is fixed in `CMakeLists.txt` (C++20, required, without compiler extensions). It cannot be changed from the command line. Every target compiles with `-Wall -Wextra -Wpedantic` (or `/W4 /permissive-` with MSVC), through the `miniredis_warnings` interface target. `compile_commands.json` is generated in the build directory for editors and tools.
@@ -82,12 +82,14 @@ Build individual targets:
 
 | Target | Output |
 |---|---|
-| `miniredis_core` | Static library with the CLI, Parser, CommandProcessor and StorageEngine |
+| `miniredis_core` | Static library with the CLI, Parser, CommandProcessor, StorageEngine, ExpiryWorker, memory-limit parsing and the ThreadPool; links the platform thread library |
 | `MiniRedis` | The application, `build/MiniRedis.exe` |
-| `storage_engine_tests`, `parser_tests`, `command_processor_tests`, `cli_tests`, `stress_tests` | Test executables in `build/` |
-| `miniredis_bench` | Benchmark executable, `build/benchmarks/miniredis_bench.exe` (only when `MINIREDIS_BUILD_BENCHMARKS` is `ON`) |
-| `miniredis_service`, `service_tests` | Thread-safe service layer used by the server, and its tests (always built; no third-party code) |
-| `MiniRedisServer`, `http_api_tests` | HTTP server and its API tests (only when `MINIREDIS_BUILD_SERVER` is `ON`) |
+| `storage_engine_tests`, `parser_tests`, `command_processor_tests`, `cli_tests`, `concurrency_tests`, `thread_pool_tests`, `stress_tests` | Test executables in `build/` |
+| `miniredis_bench`, `miniredis_concurrency_bench`, `miniredis_threadpool_bench`, `miniredis_tcp_bench` | Benchmark executables in `build/benchmarks/` (only when `MINIREDIS_BUILD_BENCHMARKS` is `ON`) |
+| `miniredis_service`, `service_tests` | Service layer used by the servers, and its tests (always built; no third-party code) |
+| `miniredis_net`, `line_protocol_tests`, `tcp_server_tests` | Sockets, line protocol, TCP server and client, and their tests (always built; no third-party code; links `ws2_32` on Windows) |
+| `MiniRedisTcpServer`, `MiniRedisClient` | The TCP server and the interactive TCP client |
+| `MiniRedisServer`, `http_api_tests` | HTTP server (which also runs the TCP server) and its API tests (only when `MINIREDIS_BUILD_SERVER` is `ON`) |
 
 ```powershell
 cmake --build build --target MiniRedis
@@ -98,6 +100,10 @@ cmake --build build-release --target miniredis_bench
 
 ```powershell
 .\build\MiniRedis.exe
+
+# With a memory limit (bytes, or kb/mb/gb; unset or 0 = no limit):
+$env:MINIREDIS_MAX_MEMORY = "64mb"; .\build\MiniRedis.exe
+Remove-Item Env:MINIREDIS_MAX_MEMORY
 ```
 
 Expected startup output:
@@ -114,6 +120,18 @@ Type commands at the prompt (see [commands.md](commands.md)). The program ends o
 Get-Content commands.txt | .\build\MiniRedis.exe
 ```
 
+### TCP server and client
+
+```powershell
+# Terminal 1: serve one database on 127.0.0.1:6380 (Ctrl+C stops it)
+.\build\MiniRedisTcpServer.exe
+
+# Terminal 2: interactive client (optional arguments: host port)
+.\build\MiniRedisClient.exe
+```
+
+The server prints its address, worker count and connection limit at startup. Settings come from `MINIREDIS_TCP_HOST`, `MINIREDIS_TCP_PORT`, `MINIREDIS_TCP_WORKERS`, `MINIREDIS_TCP_MAX_CONNECTIONS`, `MINIREDIS_TCP_MAX_LINE`, `MINIREDIS_TCP_IDLE_TIMEOUT` and `MINIREDIS_MAX_MEMORY`; see [networking.md](networking.md#3-configuration). If the port is in use, the server exits with an error naming it. Choose another with `$env:MINIREDIS_TCP_PORT = "7000"`.
+
 ## Running tests and benchmarks
 
 Tests:
@@ -126,6 +144,8 @@ Benchmarks (Release build):
 
 ```powershell
 .\build-release\benchmarks\miniredis_bench.exe --exe build-release\MiniRedis.exe
+.\build-release\benchmarks\miniredis_threadpool_bench.exe
+.\build-release\benchmarks\miniredis_tcp_bench.exe
 ```
 
 Details are in [testing.md](testing.md) and [performance.md](performance.md).
@@ -142,15 +162,17 @@ cmake --build build-server
 .\build-server\MiniRedisServer.exe
 ```
 
-Expected output:
+Expected output (the worker count depends on the machine):
 
 ```
+TCP line protocol on 127.0.0.1:6380 (16 worker threads, at most 1024 connections)
 MiniRedisServer listening on http://127.0.0.1:8080
 Allowed browser origins: http://localhost:5173 http://127.0.0.1:5173
+Memory limit: none
 Data is kept in memory only and is lost when the server stops.
 ```
 
-Press Ctrl+C to stop it. Settings come from environment variables; see [api.md](api.md#configuration). In PowerShell:
+The HTTP API and the TCP port serve the same database: a key set with `MiniRedisClient` appears in the web GUI, and the reverse. Press Ctrl+C to stop it. Settings come from environment variables; see [api.md](api.md#configuration) and, for TCP, [networking.md](networking.md#3-configuration). If port 6380 is taken, the server exits with an error naming it; set `MINIREDIS_TCP_PORT` to another port, or `MINIREDIS_TCP_ENABLED=0`. In PowerShell:
 
 ```powershell
 $env:PORT = "9000"; .\build-server\MiniRedisServer.exe

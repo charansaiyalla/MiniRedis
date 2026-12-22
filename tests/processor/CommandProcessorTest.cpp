@@ -11,6 +11,7 @@
 #include "storage/StorageEngine.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <variant>
@@ -338,7 +339,7 @@ void exactResultMessages()
     CHECK(processor.execute({CommandType::GET, {}}).message ==
           "Wrong number of arguments for GET: expected 1, got 0.");
     CHECK(processor.execute({CommandType::SET, {"k"}}).message ==
-          "Wrong number of arguments for SET: expected 2, got 1.");
+          "Wrong number of arguments for SET: expected 2 (or 4 with EX), got 1.");
     CHECK(processor.execute({CommandType::DELETE, {""}}).message ==
           "DELETE requires a non-empty key.");
 
@@ -358,7 +359,7 @@ void argumentCountCheckedBeforeEmptyKey()
     // A command with both problems reports the argument count, which is the
     // more fundamental structural error.
     CHECK(processor.execute({CommandType::SET, {""}}).message ==
-          "Wrong number of arguments for SET: expected 2, got 1.");
+          "Wrong number of arguments for SET: expected 2 (or 4 with EX), got 1.");
     CHECK(processor.execute({CommandType::GET, {"", ""}}).message ==
           "Wrong number of arguments for GET: expected 1, got 2.");
     CHECK(storage.size() == 0);
@@ -618,8 +619,10 @@ void infoReportsRealFigures()
     storage.set("ab", "xyz");
     const auto memory = storage.memoryEstimate();
     const std::string expected = std::string("name:MiniRedis\nversion:") + MINIREDIS_TEST_VERSION +
-                                 "\nkeys:1\ndata_bytes:5\nestimated_memory_bytes:" +
-                                 std::to_string(memory.estimatedBytes) + "\ncommands:" +
+                                 "\nkeys:1\nexpiring_keys:0\nexpired_keys:0\nevicted_keys:0\ndata_bytes:5"
+                                 "\nestimated_memory_bytes:" +
+                                 std::to_string(memory.estimatedBytes) +
+                                 "\nmax_memory_bytes:0\neviction_policy:lru\ncommands:" +
                                  std::to_string(miniredis::parser::commandTable().size());
     CHECK(isSuccess(run(processor, CommandType::INFO), expected));
     CHECK(storage.size() == 1);
@@ -638,7 +641,7 @@ void commandsListsEveryUsage()
         expected += (expected.empty() ? "" : "\n") + std::string(info.usage);
     }
     CHECK(result.message == expected);
-    CHECK(result.message.starts_with("SET key value\nGET key\n"));
+    CHECK(result.message.starts_with("SET key value [EX seconds]\nGET key\n"));
     CHECK(result.message.ends_with("\nQUIT\nEXIT"));
 }
 
@@ -686,6 +689,200 @@ void step2CommandsThroughParser()
     CHECK(isSuccess(exec("SIZE"), "0"));
 }
 
+
+// --- TTL commands (Step 3) -------------------------------------------------
+
+using std::chrono::milliseconds;
+using std::chrono::seconds;
+
+void expireTtlPersistReplies()
+{
+    StorageEngine::TimePoint now{};
+    StorageEngine storage([&now] { return now; });
+    CommandProcessor processor(storage);
+    CHECK(isSuccess(run(processor, CommandType::TTL, {"k"}), "-2"));
+    CHECK(isSuccess(run(processor, CommandType::EXPIRE, {"k", "60"}), "0"));
+    CHECK(!storage.exists("k")); // EXPIRE never creates a key
+    CHECK(isSuccess(run(processor, CommandType::SET, {"k", "v"}), "OK"));
+    CHECK(isSuccess(run(processor, CommandType::TTL, {"k"}), "-1"));
+    CHECK(isSuccess(run(processor, CommandType::PERSIST, {"k"}), "0"));
+    CHECK(isSuccess(run(processor, CommandType::EXPIRE, {"k", "60"}), "1"));
+    CHECK(isSuccess(run(processor, CommandType::TTL, {"k"}), "60"));
+    CHECK(isSuccess(run(processor, CommandType::PERSIST, {"k"}), "1"));
+    CHECK(isSuccess(run(processor, CommandType::TTL, {"k"}), "-1"));
+    CHECK(isSuccess(run(processor, CommandType::PERSIST, {"missing"}), "0"));
+    CHECK(isSuccess(run(processor, CommandType::EXPIRE, {"k", "2"}), "1"));
+    now += seconds{2};
+    CHECK(isSuccess(run(processor, CommandType::TTL, {"k"}), "-2"));
+    CHECK(isSuccess(run(processor, CommandType::GET, {"k"}), "(nil)"));
+}
+
+void ttlRoundsUp()
+{
+    StorageEngine::TimePoint now{};
+    StorageEngine storage([&now] { return now; });
+    CommandProcessor processor(storage);
+    CHECK(isSuccess(run(processor, CommandType::SET, {"k", "v", "EX", "10"}), "OK"));
+    CHECK(isSuccess(run(processor, CommandType::TTL, {"k"}), "10"));
+    now += milliseconds{1};
+    CHECK(isSuccess(run(processor, CommandType::TTL, {"k"}), "10")); // 9.999 s
+    now += milliseconds{999};
+    CHECK(isSuccess(run(processor, CommandType::TTL, {"k"}), "9")); // exactly 9 s
+    now += milliseconds{8'999};
+    CHECK(isSuccess(run(processor, CommandType::TTL, {"k"}), "1")); // 1 ms left: never 0
+    now += milliseconds{1};
+    CHECK(isSuccess(run(processor, CommandType::TTL, {"k"}), "-2"));
+}
+
+void setWithExCommand()
+{
+    StorageEngine::TimePoint now{};
+    StorageEngine storage([&now] { return now; });
+    CommandProcessor processor(storage);
+    CHECK(isSuccess(run(processor, CommandType::SET, {"session", "abc 123", "EX", "300"}), "OK"));
+    CHECK(isSuccess(run(processor, CommandType::GET, {"session"}), "abc 123"));
+    CHECK(isSuccess(run(processor, CommandType::TTL, {"session"}), "300"));
+    // A plain SET drops the TTL.
+    CHECK(isSuccess(run(processor, CommandType::SET, {"session", "new"}), "OK"));
+    CHECK(isSuccess(run(processor, CommandType::TTL, {"session"}), "-1"));
+    // INCR keeps a TTL, MSET drops it.
+    CHECK(isSuccess(run(processor, CommandType::SET, {"n", "1", "EX", "50"}), "OK"));
+    CHECK(isSuccess(run(processor, CommandType::INCR, {"n"}), "2"));
+    CHECK(isSuccess(run(processor, CommandType::DECR, {"n"}), "1"));
+    CHECK(isSuccess(run(processor, CommandType::TTL, {"n"}), "50"));
+    CHECK(isSuccess(run(processor, CommandType::MSET, {"n", "7"}), "OK"));
+    CHECK(isSuccess(run(processor, CommandType::TTL, {"n"}), "-1"));
+}
+
+void invalidExpireTimesChangeNothing()
+{
+    StorageEngine::TimePoint now{};
+    StorageEngine storage([&now] { return now; });
+    CommandProcessor processor(storage);
+    storage.set("k", "v");
+    const auto version = storage.version("k");
+    const std::string maxPlusOne = std::to_string(StorageEngine::kMaxTtl.count() + 1);
+    for (const std::string bad : {"0", "-1", "-100", "abc", "1.5", "+5", " 5", "5s", "", "99999999999999999999",
+                                  maxPlusOne.c_str()}) {
+        CHECK(isError(run(processor, CommandType::EXPIRE, {"k", bad}), {"Invalid expire time", "seconds"}));
+        CHECK(isError(run(processor, CommandType::SET, {"k", "changed", "EX", bad}), {"Invalid expire time"}));
+        CHECK(isError(run(processor, CommandType::SET, {"fresh", "x", "EX", bad}), {"Invalid expire time"}));
+    }
+    CHECK(storage.get("k") == "v");
+    CHECK(storage.version("k") == version);
+    CHECK(isSuccess(run(processor, CommandType::TTL, {"k"}), "-1"));
+    CHECK(!storage.exists("fresh"));
+    // An option other than EX (only reachable by building a Command directly).
+    CHECK(isError(run(processor, CommandType::SET, {"k", "v", "PX", "5"}), {"Unknown SET option 'PX'"}));
+    CHECK(storage.get("k") == "v");
+    // The limit itself is accepted.
+    const std::string max = std::to_string(StorageEngine::kMaxTtl.count());
+    CHECK(isSuccess(run(processor, CommandType::EXPIRE, {"k", max}), "1"));
+    CHECK(isSuccess(run(processor, CommandType::TTL, {"k"}), max));
+}
+
+void ttlCommandsValidateArguments()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    CHECK(isError(run(processor, CommandType::EXPIRE, {"k"}), {"EXPIRE", "expected 2, got 1"}));
+    CHECK(isError(run(processor, CommandType::EXPIRE, {"", "5"}), {"EXPIRE requires a non-empty key."}));
+    CHECK(isError(run(processor, CommandType::TTL, {}), {"TTL", "expected 1, got 0"}));
+    CHECK(isError(run(processor, CommandType::TTL, {""}), {"TTL requires a non-empty key."}));
+    CHECK(isError(run(processor, CommandType::PERSIST, {"a", "b"}), {"PERSIST", "expected 1, got 2"}));
+    CHECK(isError(run(processor, CommandType::SET, {"k", "v", "EX"}), {"SET", "expected 2 (or 4 with EX), got 3"}));
+    CHECK(isError(run(processor, CommandType::SET, {"", "v", "EX", "5"}), {"SET requires a non-empty key."}));
+    CHECK(storage.size() == 0);
+}
+
+void expiredKeysAcrossCommands()
+{
+    StorageEngine::TimePoint now{};
+    StorageEngine storage([&now] { return now; });
+    CommandProcessor processor(storage);
+    CHECK(isSuccess(run(processor, CommandType::MSET, {"a", "1", "b", "2", "c", "3"}), "OK"));
+    CHECK(isSuccess(run(processor, CommandType::EXPIRE, {"b", "1"}), "1"));
+    CHECK(isSuccess(run(processor, CommandType::SET, {"n", "41", "EX", "1"}), "OK"));
+    CHECK(isSuccess(run(processor, CommandType::DBSIZE), "4"));
+    now += seconds{1};
+    CHECK(isSuccess(run(processor, CommandType::MGET, {"a", "b", "c"}), "1) 1\n2) (nil)\n3) 3"));
+    CHECK(isSuccess(run(processor, CommandType::EXISTS, {"b"}), "0"));
+    CHECK(isSuccess(run(processor, CommandType::DBSIZE), "2"));
+    CHECK(isSuccess(run(processor, CommandType::SIZE), "2"));
+    CHECK(isSuccess(run(processor, CommandType::INCR, {"n"}), "1")); // starts again from 0
+    CHECK(isSuccess(run(processor, CommandType::DELETE, {"b"}), "0"));
+    CHECK(isSuccess(run(processor, CommandType::SET, {"t", "v", "EX", "100"}), "OK"));
+    CHECK(isSuccess(run(processor, CommandType::FLUSHDB), "OK"));
+    CHECK(isSuccess(run(processor, CommandType::TTL, {"t"}), "-2"));
+    CHECK(isSuccess(run(processor, CommandType::DBSIZE), "0"));
+}
+
+// --- Memory limit (Step 4) ---------------------------------------------------
+
+void writesOverTheLimitAreRefused()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    CHECK(isSuccess(run(processor, CommandType::SET, {"keep", "v"}), "OK"));
+    storage.setMaxMemory(storage.memoryUsage() + 100);
+    const std::string huge(5000, 'x');
+    for (const auto& [type, args] : std::vector<std::pair<CommandType, std::vector<std::string>>>{
+             {CommandType::SET, {"big", huge}},
+             {CommandType::SET, {"big", huge, "EX", "10"}},
+             {CommandType::SET, {"keep", huge}},
+             {CommandType::MSET, {"a", "1", "big", huge}},
+         }) {
+        CHECK(isError(processor.execute({type, args}),
+                      {"Out of memory", "max_memory_bytes", "Nothing was changed."}));
+    }
+    CHECK(isSuccess(run(processor, CommandType::GET, {"keep"}), "v"));
+    CHECK(isSuccess(run(processor, CommandType::DBSIZE), "1"));
+    CHECK(isSuccess(run(processor, CommandType::EXISTS, {"a"}), "0"));
+    CHECK(storage.stats().evictedKeys == 0);
+}
+
+void infoReportsTheLimitAndCounters()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    for (int i = 0; i < 4; ++i) {
+        storage.set("k" + std::to_string(i), "value");
+    }
+    storage.setMaxMemory(storage.memoryUsage());
+    CHECK(isSuccess(run(processor, CommandType::SET, {"new", "value"}), "OK")); // evicts k0
+    const auto stats = storage.stats();
+    const auto info = run(processor, CommandType::INFO);
+    CHECK(info.status == CommandStatus::SUCCESS);
+    CHECK(contains(info.message, "\nkeys:4\n"));
+    CHECK(contains(info.message, "\nevicted_keys:1\n"));
+    CHECK(contains(info.message, "\nestimated_memory_bytes:" + std::to_string(stats.memoryBytes) + "\n"));
+    CHECK(contains(info.message, "\nmax_memory_bytes:" + std::to_string(*stats.maxMemoryBytes) + "\n"));
+    // usage / limit, truncated to one decimal.
+    const auto tenths = stats.memoryBytes * 1000 / *stats.maxMemoryBytes;
+    CHECK(contains(info.message, "\nmemory_usage_percent:" + std::to_string(tenths / 10) + '.' +
+                                     std::to_string(tenths % 10) + "\n"));
+    CHECK(contains(info.message, "\neviction_policy:lru\n"));
+    // Without a limit there is no percentage.
+    storage.setMaxMemory(std::nullopt);
+    const auto unlimited = run(processor, CommandType::INFO).message;
+    CHECK(contains(unlimited, "\nmax_memory_bytes:0\n"));
+    CHECK(!contains(unlimited, "memory_usage_percent"));
+}
+
+void mgetRefreshesRecencyInOrder()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    CHECK(isSuccess(run(processor, CommandType::MSET, {"a", "1", "b", "2", "c", "3"}), "OK"));
+    storage.setMaxMemory(storage.memoryUsage());
+    // Order after MGET (old to new): c, b, a; a missing key changes nothing.
+    CHECK(isSuccess(run(processor, CommandType::MGET, {"b", "missing", "a"}), "1) 2\n2) (nil)\n3) 1"));
+    CHECK(isSuccess(run(processor, CommandType::SET, {"d", "4"}), "OK"));
+    CHECK(isSuccess(run(processor, CommandType::EXISTS, {"c"}), "0"));
+    CHECK(isSuccess(run(processor, CommandType::SET, {"e", "5"}), "OK"));
+    CHECK(isSuccess(run(processor, CommandType::EXISTS, {"b"}), "0"));
+    CHECK(isSuccess(run(processor, CommandType::GET, {"a"}), "1"));
+}
 } // namespace
 
 int main()
@@ -735,6 +932,15 @@ int main()
         {"FLUSHDB clears everything", flushdbClearsEverything},
         {"INFO reports real figures", infoReportsRealFigures},
         {"COMMANDS lists every usage", commandsListsEveryUsage},
+        {"EXPIRE, TTL and PERSIST replies", expireTtlPersistReplies},
+        {"TTL rounds up", ttlRoundsUp},
+        {"SET with EX", setWithExCommand},
+        {"invalid expire times change nothing", invalidExpireTimesChangeNothing},
+        {"TTL commands validate arguments", ttlCommandsValidateArguments},
+        {"expired keys across commands", expiredKeysAcrossCommands},
+        {"writes over the limit are refused", writesOverTheLimitAreRefused},
+        {"INFO reports the limit and counters", infoReportsTheLimitAndCounters},
+        {"MGET refreshes recency in order", mgetRefreshesRecencyInOrder},
         {"HELP lists every command", helpListsEveryCommand},
         {"QUIT ends the session without touching data", quitEndsTheSessionWithoutTouchingData},
         {"Step 2 commands through the parser", step2CommandsThroughParser},

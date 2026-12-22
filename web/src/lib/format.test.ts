@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { formatBytes, formatCount } from './format.ts';
+import { formatBytes, formatCount, formatPercent } from './format.ts';
 
 describe('formatBytes', () => {
   it('formats bytes with binary units', () => {
@@ -24,5 +24,21 @@ describe('formatCount', () => {
   it('groups thousands', () => {
     assert.equal(formatCount(0), '0');
     assert.equal(formatCount(12345), '12,345');
+  });
+});
+
+describe('formatPercent', () => {
+  it('truncates to one decimal, like INFO memory_usage_percent', () => {
+    assert.equal(formatPercent(512, 1024), '50.0%');
+    assert.equal(formatPercent(1, 3), '33.3%');
+    assert.equal(formatPercent(9996, 10000), '99.9%');
+    assert.equal(formatPercent(1024, 1024), '100.0%');
+    assert.equal(formatPercent(0, 1024), '0.0%');
+  });
+
+  it('handles invalid input', () => {
+    assert.equal(formatPercent(5, 0), '—');
+    assert.equal(formatPercent(-1, 10), '—');
+    assert.equal(formatPercent(Number.NaN, 10), '—');
   });
 });

@@ -2,7 +2,7 @@ import { useCallback } from 'react';
 
 import type { ApiClient } from '../api/client.ts';
 import { useServerResource } from '../hooks/useServerResource.ts';
-import { formatBytes, formatCount, formatTime } from '../lib/format.ts';
+import { formatBytes, formatCount, formatPercent, formatTime } from '../lib/format.ts';
 import { DisconnectedNotice } from './Notice.tsx';
 import { StatCard } from './StatCard.tsx';
 
@@ -58,7 +58,21 @@ export function Dashboard({ client, connected, dataVersion, onOpenConsole, onReq
               label="Memory Used"
               badge="Estimated"
               value={formatBytes(stats.data.estimatedMemoryBytes)}
-              note="Estimate of the hash table's heap use: entries, long strings and buckets. Not a measurement."
+              note="Estimate of the engine's heap use: entries, long strings, TTL and LRU bookkeeping, buckets. Not a measurement."
+            />
+            <StatCard
+              label="Memory Limit"
+              value={stats.data.maxMemoryBytes === null ? 'None' : formatBytes(stats.data.maxMemoryBytes)}
+              note={
+                stats.data.maxMemoryBytes === null
+                  ? 'No limit set (MINIREDIS_MAX_MEMORY), so keys are never evicted.'
+                  : `${formatPercent(stats.data.estimatedMemoryBytes, stats.data.maxMemoryBytes)} of the limit in use. Least recently used keys are evicted to stay within it.`
+              }
+            />
+            <StatCard
+              label="Keys with TTL"
+              value={formatCount(stats.data.expiringKeys)}
+              note={`Exact. Since the server started: ${formatCount(stats.data.expiredKeys)} expired, ${formatCount(stats.data.evictedKeys)} evicted.`}
             />
             <StatCard
               label="Stored Data"

@@ -29,6 +29,11 @@ export interface StatsResponse {
   keys: number;
   dataBytes: number;
   estimatedMemoryBytes: number;
+  // The engine's memory limit in bytes of estimated usage; null = no limit.
+  maxMemoryBytes: number | null;
+  expiringKeys: number; // keys that have a TTL
+  expiredKeys: number; // removed because their TTL ran out (since the server started)
+  evictedKeys: number; // removed to stay within the memory limit (since the server started)
   processMemoryBytes: number | null;
 }
 
@@ -107,12 +112,19 @@ export function parseStatsResponse(body: unknown): StatsResponse | undefined {
   if (!isObject(body) || !isCount(body.keys) || !isCount(body.dataBytes) || !isCount(body.estimatedMemoryBytes)) {
     return undefined;
   }
+  if (!isCount(body.expiringKeys) || !isCount(body.expiredKeys) || !isCount(body.evictedKeys)) return undefined;
+  const maxMemory = body.maxMemoryBytes;
+  if (maxMemory !== null && !isCount(maxMemory)) return undefined;
   const processMemory = body.processMemoryBytes;
   if (processMemory !== null && !isCount(processMemory)) return undefined;
   return {
     keys: body.keys,
     dataBytes: body.dataBytes,
     estimatedMemoryBytes: body.estimatedMemoryBytes,
+    maxMemoryBytes: maxMemory,
+    expiringKeys: body.expiringKeys,
+    expiredKeys: body.expiredKeys,
+    evictedKeys: body.evictedKeys,
     processMemoryBytes: processMemory,
   };
 }

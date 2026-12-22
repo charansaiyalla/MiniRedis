@@ -17,6 +17,7 @@ Read this before deploying:
 - All visitors share **one** database. One user's data is visible to every other user.
 - CORS only stops *browsers on other sites* from reading responses. It does not stop curl, scripts or bots.
 - There is no rate limiting and no size quota beyond the 1 MiB request limit, so the database can be filled until the instance runs out of memory.
+- `MiniRedisServer` also runs the TCP line protocol ([networking.md](networking.md)). It listens on the container's loopback interface only (`127.0.0.1:6380`) and is not exposed, so it is unreachable from outside. Render's web services route only the HTTP port anyway. Do not set `MINIREDIS_TCP_HOST=0.0.0.0` on a public host: the TCP port has no authentication and no TLS either.
 
 Use a public deployment as a demo only, with throwaway data. Adding authentication and per-user databases is listed as future work in [limitations_and_future_scope.md](limitations_and_future_scope.md).
 
@@ -27,9 +28,11 @@ Render has no native C++ runtime, so the server runs from the repository's `Dock
 What the Dockerfile does:
 
 1. Builds on `ubuntu:24.04` with GCC and CMake, using `MINIREDIS_BUILD_SERVER=ON`. This downloads the two pinned, hash-checked libraries.
-2. Runs the unit, stress, service and HTTP API tests. A failing test fails the deploy.
+2. Runs the unit, concurrency, thread pool, networking, stress, service and HTTP API tests. A failing test fails the deploy. This is also the first place where the networking code is compiled and tested on Linux: it has only been verified on Windows so far ([networking.md](networking.md#5-how-the-server-works)).
 3. Copies only the `MiniRedisServer` binary into a fresh `ubuntu:24.04` image and runs it as an unprivileged user.
 4. Sets `MINIREDIS_HOST=0.0.0.0`. Render provides `PORT` itself, and the server reads it.
+
+Optionally set `MINIREDIS_MAX_MEMORY` (for example `64mb`) in Render's environment settings, so that a public demo cannot grow until the instance runs out of memory: over the limit, least recently used keys are evicted. The limit applies to the engine's estimated memory, so leave headroom for the rest of the process (about 8 MB at startup) below the instance's memory.
 
 Steps:
 
@@ -50,6 +53,12 @@ To run the same image locally, if you have Docker:
 ```bash
 docker build -t miniredis-server .
 docker run --rm -p 8080:8080 -e MINIREDIS_ALLOWED_ORIGINS=http://localhost:5173 miniredis-server
+```
+
+To also reach the TCP server from your own machine, publish it on the host's loopback interface only:
+
+```bash
+docker run --rm -p 8080:8080 -p 127.0.0.1:6380:6380 -e MINIREDIS_TCP_HOST=0.0.0.0 miniredis-server
 ```
 
 ## 2. Frontend on Vercel

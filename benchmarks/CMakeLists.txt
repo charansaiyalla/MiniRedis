@@ -19,3 +19,24 @@ if(WIN32)
     # GetProcessMemoryInfo, used for the process memory measurements.
     target_link_libraries(miniredis_bench PRIVATE psapi)
 endif()
+
+# Step 5: cost of the engine's lock and multithreaded throughput.
+add_executable(
+    miniredis_concurrency_bench
+    ConcurrencyBenchmark.cpp
+)
+target_link_libraries(miniredis_concurrency_bench PRIVATE miniredis_core miniredis_warnings)
+
+# ThreadPool: task overhead, scaling and queue pressure.
+add_executable(
+    miniredis_threadpool_bench
+    ThreadPoolBenchmark.cpp
+)
+target_link_libraries(miniredis_threadpool_bench PRIVATE miniredis_core miniredis_warnings)
+
+# TCP server: connection set-up, latency percentiles, throughput, saturation.
+add_executable(
+    miniredis_tcp_bench
+    TcpBenchmark.cpp
+)
+target_link_libraries(miniredis_tcp_bench PRIVATE miniredis_net miniredis_warnings)

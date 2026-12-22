@@ -40,14 +40,20 @@ endif()
 add_library(
     miniredis_core STATIC
     src/cli/CLI.cpp
+    src/concurrency/ThreadPool.cpp
     src/parser/CommandTable.cpp
     src/parser/Parser.cpp
     src/processor/CommandProcessor.cpp
+    src/storage/ExpiryWorker.cpp
+    src/storage/MemoryLimit.cpp
     src/storage/StorageEngine.cpp
 )
 
 target_include_directories(miniredis_core PUBLIC ${PROJECT_SOURCE_DIR}/include)
-target_link_libraries(miniredis_core PRIVATE miniredis_warnings)
+# std::thread / std::jthread (ExpiryWorker, ThreadPool) need the platform
+# thread library.
+find_package(Threads REQUIRED)
+target_link_libraries(miniredis_core PUBLIC Threads::Threads PRIVATE miniredis_warnings)
 # Reported by the INFO command; taken from project(VERSION ...).
 target_compile_definitions(miniredis_core PRIVATE MINIREDIS_VERSION="${PROJECT_VERSION}")
 
@@ -80,6 +86,32 @@ if(WIN32)
 endif()
 
 # ---------------------------------------------------------------------------
+# TCP networking (always built; no third-party dependencies)
+# ---------------------------------------------------------------------------
+# Sockets, the line protocol, the TCP server and client.
+add_library(
+    miniredis_net STATIC
+    src/net/ConnectionLimiter.cpp
+    src/net/LineProtocol.cpp
+    src/net/Socket.cpp
+    src/net/TcpClient.cpp
+    src/net/TcpServer.cpp
+    src/net/TcpServerConfig.cpp
+)
+
+target_link_libraries(miniredis_net PUBLIC miniredis_service PRIVATE miniredis_warnings)
+if(WIN32)
+    # Winsock 2
+    target_link_libraries(miniredis_net PUBLIC ws2_32)
+endif()
+
+add_executable(MiniRedisTcpServer src/tcp_server_main.cpp)
+target_link_libraries(MiniRedisTcpServer PRIVATE miniredis_net miniredis_warnings)
+
+add_executable(MiniRedisClient src/client_main.cpp)
+target_link_libraries(MiniRedisClient PRIVATE miniredis_net miniredis_warnings)
+
+# ---------------------------------------------------------------------------
 # HTTP server for the web GUI (optional; downloads two header-only libraries)
 # ---------------------------------------------------------------------------
 # OFF by default so the CLI, tests and benchmarks keep building offline with
@@ -96,7 +128,7 @@ if(MINIREDIS_BUILD_SERVER)
     )
 
     add_executable(MiniRedisServer src/server_main.cpp)
-    target_link_libraries(MiniRedisServer PRIVATE miniredis_http miniredis_warnings)
+    target_link_libraries(MiniRedisServer PRIVATE miniredis_http miniredis_net miniredis_warnings)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -164,6 +196,21 @@ target_link_libraries(stress_tests PRIVATE miniredis_core miniredis_warnings)
 add_test(NAME Stress COMMAND stress_tests)
 
 add_executable(
+    concurrency_tests
+    tests/concurrency/ConcurrencyTest.cpp
+)
+target_link_libraries(concurrency_tests PRIVATE miniredis_core miniredis_warnings)
+add_test(NAME Concurrency COMMAND concurrency_tests)
+
+add_executable(
+    thread_pool_tests
+    tests/concurrency/ThreadPoolTest.cpp
+)
+target_link_libraries(thread_pool_tests PRIVATE miniredis_core miniredis_warnings)
+add_test(NAME ThreadPool COMMAND thread_pool_tests)
+list(APPEND MINIREDIS_TESTS ThreadPool)
+
+add_executable(
     service_tests
     tests/server/ServiceTest.cpp
 )
@@ -172,6 +219,23 @@ target_link_libraries(service_tests PRIVATE miniredis_service miniredis_warnings
 
 add_test(NAME Service COMMAND service_tests)
 list(APPEND MINIREDIS_TESTS Service)
+
+add_executable(
+    line_protocol_tests
+    tests/net/LineProtocolTest.cpp
+)
+target_link_libraries(line_protocol_tests PRIVATE miniredis_net miniredis_warnings)
+add_test(NAME LineProtocol COMMAND line_protocol_tests)
+list(APPEND MINIREDIS_TESTS LineProtocol)
+
+# Real sockets on 127.0.0.1 with ephemeral ports.
+add_executable(
+    tcp_server_tests
+    tests/net/TcpServerTest.cpp
+)
+target_link_libraries(tcp_server_tests PRIVATE miniredis_net miniredis_warnings)
+add_test(NAME TcpServer COMMAND tcp_server_tests)
+list(APPEND MINIREDIS_TESTS TcpServer)
 
 if(MINIREDIS_BUILD_SERVER)
     # Starts the real HTTP server in-process on a free loopback port and
@@ -205,6 +269,8 @@ set(MINIREDIS_E2E_SCENARIOS
     j_error_recovery
     k_step2_commands
     l_step2_errors
+    m_ttl_commands
+    n_memory_limit
 )
 
 foreach(scenario IN LISTS MINIREDIS_E2E_SCENARIOS)
@@ -221,12 +287,23 @@ foreach(scenario IN LISTS MINIREDIS_E2E_SCENARIOS)
             -DCRLF=${crlf}
             -P ${PROJECT_SOURCE_DIR}/tests/e2e/RunScenario.cmake
     )
+    # Every scenario runs with a known memory limit: none, except the one
+    # that tests the limit. An empty value means no limit, so a value set in
+    # the developer's own environment cannot change the results.
+    # n_memory_limit stores 500-byte values: with 2400 bytes exactly three
+    # fit whatever the standard library's container layout (release
+    # libstdc++ or _GLIBCXX_DEBUG), with about 200 bytes to spare either way.
+    set(max_memory "")
+    if(scenario STREQUAL "n_memory_limit")
+        set(max_memory "2400")
+    endif()
+    set_tests_properties(E2E.${scenario} PROPERTIES ENVIRONMENT "MINIREDIS_MAX_MEMORY=${max_memory}")
     list(APPEND MINIREDIS_TESTS E2E.${scenario})
 endforeach()
 
 # CTest's default timeout is effectively unlimited, so a regression that made
 # the CLI loop forever would hang the whole run. Fail such a test instead.
 set_tests_properties(
-    StorageEngine Parser CommandProcessor CLI Stress ${MINIREDIS_TESTS}
+    StorageEngine Parser CommandProcessor CLI Stress Concurrency ${MINIREDIS_TESTS}
     PROPERTIES TIMEOUT 60
 )

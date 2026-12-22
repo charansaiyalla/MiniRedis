@@ -1,0 +1,35 @@
+MiniRedis - In-Memory Key-Value Store
+Type HELP for available commands.
+miniredis> OK
+miniredis> OK
+miniredis> OK
+miniredis> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+miniredis> OK
+miniredis> 3
+miniredis> 1
+miniredis> 0
+miniredis> 1
+miniredis> 1
+miniredis> OK
+miniredis> 3
+miniredis> 0
+miniredis> 0
+miniredis> 0
+miniredis> 1
+miniredis> name:MiniRedis
+version:1.0.0
+keys:3
+expiring_keys:0
+expired_keys:0
+evicted_keys:4
+data_bytes:1503
+estimated_memory_bytes:<<number>>
+max_memory_bytes:2400
+memory_usage_percent:<<number>>.<<number>>
+eviction_policy:lru
+commands:21
+miniredis> Error: Out of memory: this write needs an estimated <<number>> bytes, more than max_memory_bytes (2400) even after evicting every other key. Nothing was changed.
+miniredis> 0
+miniredis> 3
+miniredis> 1
+miniredis> Exiting MiniRedis.

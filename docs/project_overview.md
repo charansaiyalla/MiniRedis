@@ -45,18 +45,23 @@ MiniRedis has no persistence: its data lives only as long as the process.
 
 | | Redis | MiniRedis |
 |---|---|---|
-| Access | Network server (TCP, RESP protocol), many clients | Local interactive program reading standard input |
+| Access | Network server (TCP, RESP protocol), many clients | Local interactive program reading standard input; optionally a TCP server with its own line protocol (not RESP), and a JSON HTTP API |
 | Data types | Strings, lists, hashes, sets, sorted sets, streams, … | Strings only |
 | Persistence | RDB snapshots, append-only file | None |
-| Expiry and eviction | TTL, LRU/LFU eviction policies | None |
+| Expiry and eviction | TTL with second and millisecond commands; several eviction policies (approximate LRU/LFU, random, volatile) | TTL in whole seconds (`EXPIRE`, `TTL`, `PERSIST`, `SET ... EX`); exact LRU eviction under an optional estimated-memory limit |
+| Concurrency | Single-threaded command execution with I/O threads | A thread-safe engine with one mutex; a background expiry thread; for TCP, one I/O thread plus a worker thread pool |
 | Scale | Replication, clustering | Single process |
-| Command set | Hundreds of commands | 18: `SET`, `GET`, `DELETE`, `EXISTS`, `MSET`, `MGET`, `INCR`, `DECR`, `SIZE`, `DBSIZE`, `CLEAR`, `FLUSHDB`, `PING`, `INFO`, `COMMANDS`, `HELP`, `QUIT`, `EXIT` |
+| Command set | Hundreds of commands | 21: `SET`, `GET`, `DELETE`, `EXISTS`, `MSET`, `MGET`, `INCR`, `DECR`, `EXPIRE`, `TTL`, `PERSIST`, `SIZE`, `DBSIZE`, `CLEAR`, `FLUSHDB`, `PING`, `INFO`, `COMMANDS`, `HELP`, `QUIT`, `EXIT` |
 
 Some MiniRedis commands also differ from the Redis command of a similar name. For example, Redis uses `DEL` where MiniRedis uses `DELETE`; a MiniRedis `SET` value is the rest of the line rather than a quoted argument; `MGET` prints numbered plain-text lines; and `PING` takes no message. `DBSIZE` and `FLUSHDB` are accepted as the Redis names for `SIZE` and `CLEAR`. **MiniRedis is not a Redis replacement and is not compatible with Redis clients.**
 
 ## What MiniRedis supports
 
-- 18 commands ([commands.md](commands.md)): single-key `SET`, `GET`, `DELETE`, `EXISTS`; multi-key `MSET`, `MGET`; 64-bit counters `INCR`, `DECR`; `SIZE`/`DBSIZE`, `CLEAR`/`FLUSHDB`; `PING`, `INFO`, `COMMANDS`, `HELP`; and `QUIT`, `EXIT`.
+- 21 commands ([commands.md](commands.md)): single-key `SET`, `GET`, `DELETE`, `EXISTS`; multi-key `MSET`, `MGET`; 64-bit counters `INCR`, `DECR`; expiry `EXPIRE`, `TTL`, `PERSIST` and `SET key value EX seconds`; `SIZE`/`DBSIZE`, `CLEAR`/`FLUSHDB`; `PING`, `INFO`, `COMMANDS`, `HELP`; and `QUIT`, `EXIT`.
+- Key expiry on a monotonic clock, with lazy, write-time and background removal.
+- An optional memory limit (`MINIREDIS_MAX_MEMORY`) on the engine's estimated memory, with least-recently-used eviction and counters in `INFO`.
+- A thread-safe storage engine, so the background expiry thread and the HTTP and TCP servers' threads can share it.
+- A TCP server for many simultaneous clients (`MiniRedisTcpServer`, or built into `MiniRedisServer` next to the HTTP API, sharing its database), with a line protocol, pipelining, a connection limit, a request size limit, an optional idle timeout and graceful shutdown (on a signal, only in `MiniRedisTcpServer`); plus `MiniRedisClient`. Commands run on a reusable `ThreadPool` ([networking.md](networking.md)).
 - An internal version number on every entry, updated by each write (not yet shown by any command).
 - Case-insensitive command names; case-sensitive keys and values.
 - Values that contain spaces, and empty values.
@@ -66,7 +71,7 @@ Some MiniRedis commands also differ from the Redis command of a similar name. Fo
 
 ## What MiniRedis does not support
 
-The following are not supported: persistence, networking or the Redis protocol, data types other than strings, key expiry (TTL), eviction (LRU), authentication, multi-threading or concurrent clients, replication and clustering. [limitations_and_future_scope.md](limitations_and_future_scope.md) lists these limitations and separates them clearly from possible future work.
+The following are not supported: persistence, the Redis protocol (the HTTP server speaks JSON and the TCP server its own line protocol), data types other than strings, millisecond TTL commands, eviction policies other than LRU, parallel command execution (one lock serialises the engine), authentication, TLS, replication and clustering. [limitations_and_future_scope.md](limitations_and_future_scope.md) lists these limitations and separates them clearly from possible future work.
 
 ## Project goals
 
@@ -82,6 +87,7 @@ The following are not supported: persistence, networking or the Redis protocol, 
 - Using standard-library vocabulary types well: `std::unordered_map`, `std::optional`, `std::variant`, `std::string_view`, `enum class`.
 - Separating parsing, execution and storage, and modelling errors as values rather than exceptions where errors are expected.
 - Writing tests that need no external framework, plus end-to-end tests driven by CMake/CTest.
+- Concurrency and networking with the standard library and system sockets: a thread pool with futures and backpressure, non-blocking sockets with `poll`, framing a byte stream, and RAII for threads, sockets and connection slots.
 - Building a benchmark harness, interpreting noisy measurements, and choosing optimisations from evidence.
 
 ## Where to go next
@@ -91,6 +97,7 @@ The following are not supported: persistence, networking or the Redis protocol, 
 | Build and run it | [build_and_installation.md](build_and_installation.md) |
 | Use the commands | [commands.md](commands.md) |
 | Understand the design | [architecture.md](architecture.md), [modules.md](modules.md), [design_decisions.md](design_decisions.md) |
+| Connect over TCP | [networking.md](networking.md) |
 | Run or extend the tests | [testing.md](testing.md) |
 | See performance results | [performance.md](performance.md) |
 | Find your way around the repository | [project_structure.md](project_structure.md) |

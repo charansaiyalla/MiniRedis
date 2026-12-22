@@ -148,7 +148,14 @@ void HttpServer::Impl::configure()
         json body{{"keys", stats.keys},
                   {"dataBytes", stats.dataBytes},
                   {"estimatedMemoryBytes", stats.estimatedMemoryBytes},
+                  {"maxMemoryBytes", nullptr},
+                  {"expiringKeys", stats.expiringKeys},
+                  {"expiredKeys", stats.expiredKeys},
+                  {"evictedKeys", stats.evictedKeys},
                   {"processMemoryBytes", nullptr}};
+        if (stats.maxMemoryBytes) {
+            body["maxMemoryBytes"] = *stats.maxMemoryBytes;
+        }
         if (stats.processMemoryBytes) {
             body["processMemoryBytes"] = *stats.processMemoryBytes;
         }

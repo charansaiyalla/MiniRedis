@@ -69,6 +69,55 @@ ParseError usageError(const CommandInfo& info, std::string_view problem)
     return ParseError{std::move(message)};
 }
 
+bool isExKeyword(std::string_view word)
+{
+    return word.size() == 2 && (word[0] == 'E' || word[0] == 'e') && (word[1] == 'X' || word[1] == 'x');
+}
+
+// Result of looking for a trailing "EX <seconds>" in SET's raw value text.
+struct ExpiryOption {
+    bool matched = false;
+    std::string_view value;   // the text before EX, without the spaces before EX
+    std::string_view seconds; // the word after EX
+};
+
+// Matches text ending in: <whitespace> EX <whitespace> <word> [whitespace].
+// EX may also be the very first word (then value is empty, which the caller
+// rejects). Works backwards, so whitespace inside the value is untouched.
+ExpiryOption splitExpiryOption(std::string_view text)
+{
+    std::size_t end = text.size();
+    while (end > 0 && isSpace(text[end - 1])) {
+        --end;
+    }
+    std::size_t start = end;
+    while (start > 0 && !isSpace(text[start - 1])) {
+        --start;
+    }
+    if (start == end || start == 0) {
+        return {}; // fewer than two words
+    }
+    const std::string_view seconds = text.substr(start, end - start);
+
+    std::size_t exEnd = start;
+    while (exEnd > 0 && isSpace(text[exEnd - 1])) {
+        --exEnd;
+    }
+    std::size_t exStart = exEnd;
+    while (exStart > 0 && !isSpace(text[exStart - 1])) {
+        --exStart;
+    }
+    if (!isExKeyword(text.substr(exStart, exEnd - exStart))) {
+        return {};
+    }
+
+    std::size_t valueEnd = exStart;
+    while (valueEnd > 0 && isSpace(text[valueEnd - 1])) {
+        --valueEnd;
+    }
+    return {true, text.substr(0, valueEnd), seconds};
+}
+
 ParseResult parseSet(const CommandInfo& info, Scanner& scanner)
 {
     const std::string_view key = scanner.nextToken();
@@ -82,13 +131,29 @@ ParseResult parseSet(const CommandInfo& info, Scanner& scanner)
         return usageError(info, "SET requires a value after the key.");
     }
     const std::string_view value = scanner.restAfterSeparator();
+
+    // The EX option: a line whose last two words are "EX <seconds>" sets a
+    // TTL, and the value is the text before them. Anything else is a plain
+    // value, exactly as before. The seconds word is checked by the
+    // CommandProcessor, so "SET k v EX abc" is an error rather than a value.
+    const auto option = splitExpiryOption(value);
+    if (option.matched && option.value.empty()) {
+        return usageError(info, "SET requires a value before EX.");
+    }
+
     // Built element by element rather than from a braced list: the elements
     // of an initializer_list are const, so the vector would have to copy each
     // string a second time. emplace_back constructs each one once, in place.
     std::vector<std::string> arguments;
-    arguments.reserve(2);
+    arguments.reserve(option.matched ? 4 : 2);
     arguments.emplace_back(key);
-    arguments.emplace_back(value);
+    if (option.matched) {
+        arguments.emplace_back(option.value);
+        arguments.emplace_back("EX");
+        arguments.emplace_back(option.seconds);
+    } else {
+        arguments.emplace_back(value);
+    }
     return Command{info.type, std::move(arguments)};
 }
 

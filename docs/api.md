@@ -1,6 +1,6 @@
 # HTTP API reference
 
-`MiniRedisServer` puts the MiniRedis engine behind a small JSON-over-HTTP API, used by the [web GUI](web_gui.md). It is not the Redis protocol (RESP): Redis clients and `redis-cli` cannot talk to it.
+`MiniRedisServer` puts the MiniRedis engine behind a small JSON-over-HTTP API, used by the [web GUI](web_gui.md). It is not the Redis protocol (RESP): Redis clients and `redis-cli` cannot talk to it. The same process also serves the same database over TCP, with a line protocol ([networking.md](networking.md)); a key written through one is immediately visible through the other.
 
 - Base URL (local default): `http://127.0.0.1:8080`
 - Request and response bodies are UTF-8 JSON (`Content-Type: application/json`).
@@ -19,10 +19,13 @@
 `POST /api/command` takes one command line, exactly as you would type it at the native CLI's `miniredis>` prompt. The server passes it through the same `Parser` and `CommandProcessor` as the CLI, against one shared `StorageEngine`:
 
 ```text
-HTTP request -> HttpServer -> MiniRedisService (mutex) -> Parser -> CommandProcessor -> StorageEngine
+HTTP request -> HttpServer -> MiniRedisService -> Parser -> CommandProcessor -> StorageEngine
+TCP line     -> TcpServer -> ThreadPool worker -> MiniRedisService -> ...   (same service, same engine)
 ```
 
-So the syntax, the results and every error message are identical to the native CLI. [commands.md](commands.md) describes the commands. Requests from all clients run one at a time, in the order the server receives them.
+So the syntax, the results and every error message are identical to the native CLI, including `SET ... EX`, `EXPIRE`, `TTL`, `PERSIST` and the out-of-memory error. [commands.md](commands.md) describes the commands.
+
+Requests from HTTP and TCP clients may run at the same time. Each command is atomic, because it is a single call into the engine, which has one lock. Concurrent commands therefore behave as if they ran one after another in some order. A background thread in the service removes expired keys; it uses the engine's own lock, so it never interferes with a request.
 
 ## GET /api/health
 
@@ -107,21 +110,30 @@ Returns stored entries, sorted by key (byte order), with their values:
 
 ## GET /api/stats
 
+Response from a server started with `MINIREDIS_MAX_MEMORY=4kb`, holding 27 keys, one of them with a TTL:
+
 ```json
-{"dataBytes":14,"estimatedMemoryBytes":184,"keys":1,"processMemoryBytes":7200768}
+{"dataBytes":79,"estimatedMemoryBytes":3952,"evictedKeys":0,"expiredKeys":0,"expiringKeys":1,"keys":27,"maxMemoryBytes":4096,"processMemoryBytes":8069120}
 ```
 
 | Field | Exact or estimate | Meaning |
 | --- | --- | --- |
-| `keys` | Exact | Number of stored keys (same as `SIZE`) |
+| `keys` | Exact | Number of stored keys (same as `SIZE`); expired keys are never counted |
 | `dataBytes` | Exact | Sum of the lengths of all keys and values, in bytes |
-| `estimatedMemoryBytes` | **Estimate** | Modelled heap use of the hash table (see below) |
+| `estimatedMemoryBytes` | **Estimate** | Modelled heap use of the engine (see below); the figure the memory limit applies to |
+| `maxMemoryBytes` | Exact | The memory limit from `MINIREDIS_MAX_MEMORY`, or `null` if there is none |
+| `expiringKeys` | Exact | Number of keys that have a TTL |
+| `expiredKeys` | Exact | Keys removed because their TTL ran out, since the server started |
+| `evictedKeys` | Exact | Keys evicted to stay within the memory limit, since the server started |
 | `processMemoryBytes` | OS reported | Memory of the whole server process: working set on Windows, VmRSS on Linux. `null` where unavailable |
 
-`estimatedMemoryBytes` is computed by `StorageEngine::memoryEstimate()`. It counts:
+All engine figures come from one `StorageEngine::stats()` call, so they describe the same moment.
 
-- one hash node per entry (two `std::string` objects, a next pointer and a cached hash);
-- a separate heap block for each key or value too long for the small-string buffer (from its real capacity);
+`estimatedMemoryBytes` is computed by the engine as a running total. It counts:
+
+- one hash node per entry (the key, the entry's value, version, TTL position and LRU position, a next pointer and a cached hash);
+- one LRU list node per entry, and one expiry-index node per key with a TTL;
+- a separate heap block for each key or value too long for the small-string buffer (its length + 1);
 - the bucket array.
 
 It does not include allocator bookkeeping, alignment padding or memory the heap keeps after a deletion, and the node layout follows libstdc++. It is a model, not a measurement, which is why the GUI labels it "Estimated". `processMemoryBytes` is a real measurement, but of the whole process, including the HTTP server and its threads.
@@ -150,8 +162,11 @@ Browsers only allow a page to read API responses if the server allows the page's
 | `MINIREDIS_HOST` | `127.0.0.1` | Listen address. Use `0.0.0.0` in a container |
 | `PORT` | `8080` | Listen port, 0–65535. Render sets this automatically |
 | `MINIREDIS_ALLOWED_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated browser origins, without a trailing slash |
+| `MINIREDIS_MAX_MEMORY` | unset (no limit) | Memory limit for the engine's estimated usage: bytes, or a number with `kb`, `mb` or `gb` (1024-based). `0` or empty means no limit. Over the limit, least recently used keys are evicted |
 
-An invalid `PORT` or an empty `MINIREDIS_HOST` stops the server at startup with a message.
+An invalid `PORT`, an empty `MINIREDIS_HOST` or an invalid `MINIREDIS_MAX_MEMORY` stops the server at startup with a message. The server prints the limit in use at startup (`Memory limit: 4096 bytes (estimated usage, LRU eviction)`).
+
+The TCP server inside `MiniRedisServer` is configured with the `MINIREDIS_TCP_*` variables ([networking.md](networking.md#3-configuration)). By default it listens on `127.0.0.1:6380`, even when `MINIREDIS_HOST` is `0.0.0.0`. `MINIREDIS_TCP_ENABLED=0` turns it off. An invalid TCP setting, or a TCP port that cannot be bound, also stops the server at startup. Stopping the TCP server never stops the HTTP API.
 
 ## Security
 

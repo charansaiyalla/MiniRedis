@@ -19,12 +19,15 @@ struct ServerConfig {
     std::vector<std::string> allowedOrigins{"http://localhost:5173", "http://127.0.0.1:5173"};
     std::size_t maxRequestBodyBytes = 1024 * 1024;
     std::size_t keyListLimit = 1000;
+    // Limit on the engine's estimated memory usage; nullopt = no limit.
+    std::optional<std::size_t> maxMemoryBytes;
 };
 
 // Reads settings from environment variables, falling back to the defaults:
 //   MINIREDIS_HOST            listen address, e.g. 0.0.0.0 in a container
 //   PORT                      listen port (set by hosts such as Render)
 //   MINIREDIS_ALLOWED_ORIGINS comma-separated list of allowed origins
+//   MINIREDIS_MAX_MEMORY      memory limit, e.g. 64mb (0 or unset = none)
 // lookup returns a variable's value or nullopt; it is injectable for tests.
 // Returns an error message instead of a config if a value is invalid.
 struct ConfigResult {

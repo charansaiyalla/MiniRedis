@@ -3,8 +3,8 @@ Type HELP for available commands.
 miniredis> Error: Unknown command 'INVALID'. Type HELP for a list of commands.
 miniredis> Error: Unknown command 'INVALID'. Type HELP for a list of commands.
 miniredis> Error: Wrong number of arguments for GET: expected 1, got 0. Usage: GET key
-miniredis> Error: SET requires a key and a value. Usage: SET key value
-miniredis> Error: SET requires a value after the key. Usage: SET key value
+miniredis> Error: SET requires a key and a value. Usage: SET key value [EX seconds]
+miniredis> Error: SET requires a value after the key. Usage: SET key value [EX seconds]
 miniredis> OK
 miniredis> Error: Unknown command 'nope'. Type HELP for a list of commands.
 miniredis> 1

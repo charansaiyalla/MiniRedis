@@ -1,5 +1,7 @@
 # Bottleneck analysis (Phase 14, Step 14.8)
 
+> Historical record of the Phase 14 engine (no TTL, LRU or lock). Steps 3–5 added per-operation bookkeeping and a mutex; their cost is measured in [benchmark_results/step3_5.md](benchmark_results/step3_5.md).
+
 Each candidate below was identified by code review or by the baseline ([benchmark_results/baseline.md](benchmark_results/baseline.md)), and then checked against measured evidence. A candidate is only optimised if all of the following hold:
 1. The evidence shows a real cost.
 2. The fix is small and local.

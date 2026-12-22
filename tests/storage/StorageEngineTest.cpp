@@ -6,8 +6,10 @@
 // The process exits non-zero if any check fails, which CTest reports as failure.
 
 #include "storage/StorageEngine.hpp"
+#include "storage/MemoryLimit.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -800,6 +802,742 @@ void setManyEmptyAndLarge()
     CHECK(store.get("big") == std::string(1 << 20, 'x'));
 }
 
+
+// --- TTL and expiration (Step 3) -------------------------------------------
+//
+// These tests never sleep: the engine reads time from a lambda over a local
+// TimePoint that the test moves forward by hand.
+
+using std::chrono::milliseconds;
+using std::chrono::seconds;
+using miniredis::storage::TtlStatus;
+using TimePoint = StorageEngine::TimePoint;
+
+void expireExistingAndMissingKeys()
+{
+    TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    store.set("k", "v");
+    CHECK(store.expire("k", seconds{10}));
+    CHECK(store.ttl("k").status == TtlStatus::Expiring);
+    // A missing key is not created.
+    CHECK(!store.expire("missing", seconds{10}));
+    CHECK(!store.exists("missing"));
+    CHECK(store.size() == 1);
+}
+
+void ttlReportsStatusAndRemainingTime()
+{
+    TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    CHECK(store.ttl("missing").status == TtlStatus::Missing);
+    store.set("permanent", "v");
+    CHECK(store.ttl("permanent").status == TtlStatus::NoExpiry);
+    store.set("temp", "v", seconds{60});
+    auto info = store.ttl("temp");
+    CHECK(info.status == TtlStatus::Expiring);
+    CHECK(info.remaining == seconds{60});
+    now += milliseconds{59'500};
+    info = store.ttl("temp");
+    CHECK(info.status == TtlStatus::Expiring);
+    CHECK(info.remaining == milliseconds{500});
+    now += milliseconds{500};
+    CHECK(store.ttl("temp").status == TtlStatus::Missing);
+}
+
+void keyExpiresExactlyAtItsDeadline()
+{
+    TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    store.set("k", "v", seconds{5});
+    now += seconds{5} - std::chrono::nanoseconds{1};
+    CHECK(store.get("k") == "v"); // one tick before: still there
+    now += std::chrono::nanoseconds{1};
+    CHECK(store.get("k") == std::nullopt); // at the deadline: gone
+    CHECK(!store.exists("k"));
+}
+
+void expiredKeysBehaveAsMissingEverywhere()
+{
+    TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    store.set("live", "1");
+    for (const char* key : {"a", "b", "c", "d", "e", "f"}) {
+        store.set(key, "5", seconds{1});
+    }
+    now += seconds{1};
+    CHECK(store.get("a") == std::nullopt);
+    CHECK(!store.exists("b"));
+    CHECK(store.version("c") == std::nullopt);
+    CHECK(!store.remove("d"));
+    CHECK(store.ttl("e").status == TtlStatus::Missing);
+    CHECK(!store.expire("f", seconds{10}));
+    CHECK(!store.persist("f"));
+    CHECK(store.size() == 1);
+    CHECK(store.entries() == (std::vector<std::pair<std::string, std::string>>{{"live", "1"}}));
+    CHECK(store.memoryEstimate().dataBytes == 5);
+    const auto stats = store.stats();
+    CHECK(stats.keys == 1);
+    CHECK(stats.expiringKeys == 0);
+}
+
+void persistRemovesExpiry()
+{
+    TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    store.set("temp", "v", seconds{10});
+    store.set("permanent", "v");
+    CHECK(store.persist("temp"));
+    CHECK(store.ttl("temp").status == TtlStatus::NoExpiry);
+    CHECK(!store.persist("temp"));      // no expiry any more
+    CHECK(!store.persist("permanent")); // never had one
+    CHECK(!store.persist("missing"));
+    CHECK(!store.exists("missing"));
+    now += seconds{3600};
+    CHECK(store.get("temp") == "v");
+}
+
+void setWithTtlAndPlainWritesClearingIt()
+{
+    TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    store.set("k", "v1", seconds{10});
+    CHECK(store.get("k") == "v1");
+    // A plain SET replaces the value and drops the expiry.
+    store.set("k", "v2");
+    CHECK(store.ttl("k").status == TtlStatus::NoExpiry);
+    // SET with a TTL replaces an earlier TTL.
+    store.set("k", "v3", seconds{10});
+    store.set("k", "v4", seconds{20});
+    CHECK(store.ttl("k").remaining == seconds{20});
+    // setMany drops expiries too.
+    store.set("m", "1", seconds{10});
+    store.setMany({{"m", "2"}, {"n", "3"}});
+    CHECK(store.ttl("m").status == TtlStatus::NoExpiry);
+    CHECK(store.stats().expiringKeys == 1); // only k
+    // EXPIRE replaces the deadline.
+    CHECK(store.expire("k", seconds{5}));
+    CHECK(store.ttl("k").remaining == seconds{5});
+    CHECK(store.stats().expiringKeys == 1);
+}
+
+void invalidTtlsAreRejectedWithoutChanges()
+{
+    TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    store.set("k", "v");
+    const auto versionBefore = store.version("k");
+    CHECK_THROWS_AS(store.set("k", "new", milliseconds{0}), std::invalid_argument);
+    CHECK_THROWS_AS(store.set("k", "new", milliseconds{-1}), std::invalid_argument);
+    CHECK_THROWS_AS(store.set("k", "new", StorageEngine::kMaxTtl + milliseconds{1}), std::invalid_argument);
+    CHECK_THROWS_AS(store.set("fresh", "new", seconds{0}), std::invalid_argument);
+    CHECK_THROWS_AS(store.expire("k", seconds{0}), std::invalid_argument);
+    CHECK_THROWS_AS(store.expire("k", seconds{-5}), std::invalid_argument);
+    CHECK_THROWS_AS(store.expire("", seconds{5}), std::invalid_argument);
+    CHECK_THROWS_AS((void)store.ttl(""), std::invalid_argument);
+    CHECK_THROWS_AS(store.persist(""), std::invalid_argument);
+    CHECK(store.get("k") == "v");
+    CHECK(!store.exists("fresh"));
+    CHECK(store.ttl("k").status == TtlStatus::NoExpiry);
+    CHECK(store.version("k") == versionBefore);
+    // The largest accepted TTL works.
+    store.set("long", "v", StorageEngine::kMaxTtl);
+    CHECK(store.ttl("long").remaining == StorageEngine::kMaxTtl);
+    CHECK(store.expire("k", StorageEngine::kMaxTtl));
+}
+
+void incrementKeepsExpiryAndRestartsExpiredKeys()
+{
+    TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    store.set("counter", "10", seconds{10});
+    CHECK(store.incrementBy("counter", 1) == IncrementResult{std::int64_t{11}});
+    CHECK(store.incrementBy("counter", -2) == IncrementResult{std::int64_t{9}});
+    CHECK(store.ttl("counter").remaining == seconds{10}); // expiry kept
+    now += seconds{10};
+    // Expired: counts as missing, so it starts again from 0 with no TTL.
+    CHECK(store.incrementBy("counter", 1) == IncrementResult{std::int64_t{1}});
+    CHECK(store.ttl("counter").status == TtlStatus::NoExpiry);
+}
+
+void lazyExpiryRemovesOnAccess()
+{
+    TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    store.set("a", "1", seconds{1});
+    store.set("b", "2", seconds{1});
+    store.set("c", "3", seconds{1});
+    now += seconds{2};
+    CHECK(store.stats().expiredKeys == 0); // nothing removed yet
+    CHECK(store.get("a") == std::nullopt);
+    CHECK(store.stats().expiredKeys == 1); // removed by the lookup
+    CHECK(!store.exists("b"));
+    CHECK(store.stats().expiredKeys == 2);
+    CHECK(store.stats().keys == 0); // c is left out although still stored
+}
+
+void activeExpiryIsBoundedAndOrdered()
+{
+    TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    for (int i = 0; i < 100; ++i) {
+        store.set("k" + std::to_string(i), "v", seconds{1 + i});
+    }
+    store.set("permanent", "v");
+    now += seconds{50}; // k0..k49 have expired
+    CHECK(store.removeExpired(10) == 10);
+    CHECK(store.stats().expiredKeys == 10);
+    // Earliest first: k0..k9 are gone and k10 is still stored (expired).
+    CHECK(store.removeExpired(1000) == 40);
+    CHECK(store.removeExpired(1000) == 0); // only expired keys are touched
+    CHECK(store.stats().expiredKeys == 50);
+    CHECK(store.size() == 51);
+    CHECK(store.get("k50") == "v");
+    CHECK(store.removeExpired(0) == 0);
+}
+
+void writesReclaimABatchOfExpiredKeys()
+{
+    TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    for (int i = 0; i < 50; ++i) {
+        store.set("k" + std::to_string(i), "v", seconds{1});
+    }
+    now += seconds{1};
+    store.set("other", "v"); // any write removes a bounded batch first
+    CHECK(store.stats().expiredKeys == StorageEngine::kExpireBatchPerWrite);
+    store.setMany({{"x", "1"}});
+    CHECK(store.stats().expiredKeys == 2 * StorageEngine::kExpireBatchPerWrite);
+    CHECK(store.size() == 2);
+}
+
+void expiryAndClear()
+{
+    TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    store.set("a", "1", seconds{10});
+    store.set("b", "2");
+    store.clear();
+    CHECK(store.size() == 0);
+    CHECK(store.stats().expiringKeys == 0);
+    CHECK(store.stats().expiredKeys == 0); // cleared, not expired
+    CHECK(store.removeExpired(100) == 0);
+    store.set("a", "again");
+    now += seconds{20};
+    CHECK(store.get("a") == "again"); // the old expiry did not survive
+}
+
+void expiryVersionPolicy()
+{
+    TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    store.set("k", "v");
+    const auto v1 = *store.version("k");
+    // EXPIRE and PERSIST change metadata only.
+    CHECK(store.expire("k", seconds{10}));
+    CHECK(store.version("k") == v1);
+    CHECK(store.persist("k"));
+    CHECK(store.version("k") == v1);
+    // Failed operations use no version: the next write gets v1 + 1.
+    CHECK(!store.expire("missing", seconds{10}));
+    CHECK(!store.persist("missing"));
+    CHECK_THROWS_AS(store.expire("k", seconds{0}), std::invalid_argument);
+    store.set("k", "v2", seconds{5}); // SET EX is a write
+    CHECK(store.version("k") == v1 + 1);
+    // An expired and re-created key gets a newer version, never a reused one.
+    now += seconds{5};
+    CHECK(store.version("k") == std::nullopt);
+    store.set("k", "v3");
+    CHECK(store.version("k") == v1 + 2);
+}
+
+void copiesAndMovesKeepExpiry()
+{
+    TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    store.set("temp", "v", seconds{10});
+    store.set("permanent", "v");
+
+    StorageEngine copy = store;
+    CHECK(copy.ttl("temp").remaining == seconds{10});
+    CHECK(copy.persist("temp")); // the copy's index is its own
+    CHECK(store.ttl("temp").status == TtlStatus::Expiring);
+
+    StorageEngine moved = std::move(store);
+    CHECK(moved.ttl("temp").remaining == seconds{10});
+    CHECK(store.size() == 0); // NOLINT(bugprone-use-after-move): moved-from is empty and usable
+    store.set("again", "v", seconds{1});
+    CHECK(store.exists("again"));
+
+    StorageEngine assigned;
+    assigned = moved;
+    now += seconds{10};
+    CHECK(!assigned.exists("temp"));
+    CHECK(assigned.exists("permanent"));
+    CHECK(copy.exists("temp"));
+    assigned = std::move(copy);
+    CHECK(assigned.ttl("temp").status == TtlStatus::NoExpiry);
+}
+
+void emptyTimeSourceIsRejected()
+{
+    CHECK_THROWS_AS(StorageEngine(StorageEngine::TimeSource{}), std::invalid_argument);
+    // The default engine uses the real steady clock.
+    StorageEngine store;
+    store.set("k", "v", seconds{100});
+    const auto info = store.ttl("k");
+    CHECK(info.status == TtlStatus::Expiring);
+    CHECK(info.remaining > seconds{99});
+    CHECK(info.remaining <= seconds{100});
+}
+
+// --- Memory accounting and eviction (Step 4) --------------------------------
+//
+// Byte figures are estimates from the engine's model, so these tests check
+// relations (what grows, what returns to an earlier figure, what fits under
+// a limit) rather than platform-specific constants. verifyIntegrity()
+// recounts everything from scratch, so calling it after operations proves
+// the running totals, the recency list and the expiry index have not
+// drifted from the data.
+
+using miniredis::storage::MemoryLimitError;
+
+// A store filled with keys k0..k(count-1), inserted in order (so k0 is the
+// least recently used), and its limit set to exactly the usage at that
+// point: one more entry of the same size cannot fit without an eviction.
+StorageEngine fullStore(int count)
+{
+    StorageEngine store;
+    for (int i = 0; i < count; ++i) {
+        store.set("k" + std::to_string(i), "value");
+    }
+    store.setMaxMemory(store.memoryUsage());
+    return store;
+}
+
+void memoryOfEmptyStore()
+{
+    const StorageEngine store;
+    const auto stats = store.stats();
+    CHECK(stats.keys == 0);
+    CHECK(stats.dataBytes == 0);
+    CHECK(stats.memoryBytes == store.memoryUsage());
+    CHECK(store.memoryEstimate().estimatedBytes == store.memoryUsage());
+    CHECK(store.memoryUsage() < 1024); // the bucket array only
+    CHECK(!store.maxMemory());
+    CHECK(store.verifyIntegrity());
+}
+
+void memoryFollowsWritesAndDeletes()
+{
+    StorageEngine store;
+    store.set("a", "1");
+    const std::size_t oneKey = store.memoryUsage();
+    store.set("b", "2");
+    const std::size_t twoKeys = store.memoryUsage();
+    CHECK(twoKeys > oneKey);
+    // Same-sized entries cost the same.
+    store.set("c", "3");
+    CHECK(store.memoryUsage() - twoKeys == twoKeys - oneKey);
+    CHECK(store.remove("c"));
+    CHECK(store.memoryUsage() == twoKeys);
+    // A value too long for the inline buffer adds its own block.
+    store.set("b", std::string(1000, 'x'));
+    CHECK(store.memoryUsage() >= twoKeys + 1000);
+    CHECK(store.memoryEstimate().dataBytes == 2 + 1 + 1000);
+    // Replacing it with a short value returns to the earlier figure.
+    store.set("b", "2");
+    CHECK(store.memoryUsage() == twoKeys);
+    CHECK(store.remove("b"));
+    CHECK(store.memoryUsage() == oneKey);
+    CHECK(store.verifyIntegrity());
+}
+
+void memoryFollowsMetadataAndCounters()
+{
+    StorageEngine::TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    store.set("n", "9");
+    const std::size_t base = store.memoryUsage();
+    // EXPIRE adds an expiry record, PERSIST removes it again.
+    CHECK(store.expire("n", std::chrono::seconds{10}));
+    const std::size_t withTtl = store.memoryUsage();
+    CHECK(withTtl > base);
+    CHECK(store.persist("n"));
+    CHECK(store.memoryUsage() == base);
+    // INCR from 9 to 10 changes the data size by one byte.
+    CHECK(store.incrementBy("n", 1) == IncrementResult{std::int64_t{10}});
+    CHECK(store.memoryEstimate().dataBytes == 1 + 2);
+    CHECK(store.memoryUsage() == base); // both lengths fit inline
+    // GET, EXISTS and failed writes change nothing.
+    (void)store.get("n");
+    (void)store.exists("n");
+    store.set("text", "abc");
+    const std::size_t before = store.memoryUsage();
+    CHECK(store.incrementBy("text", 1) == IncrementResult{IncrementError::NotAnInteger});
+    CHECK(store.memoryUsage() == before);
+    // MSET adds and replaces.
+    store.setMany({{"n", "1"}, {"m", "2"}});
+    CHECK(store.memoryEstimate().dataBytes == 2 + 2 + 7);
+    CHECK(store.verifyIntegrity());
+}
+
+void memoryAfterClearAndFlush()
+{
+    StorageEngine store;
+    const std::size_t empty = store.memoryUsage();
+    for (int i = 0; i < 1000; ++i) {
+        store.set("key" + std::to_string(i), std::string(100, 'v'), std::chrono::seconds{100});
+    }
+    CHECK(store.memoryUsage() > 1000 * 100);
+    store.clear();
+    const auto stats = store.stats();
+    CHECK(stats.dataBytes == 0);
+    CHECK(stats.expiringKeys == 0);
+    // Only the bucket array is left (it keeps its grown size).
+    CHECK(store.memoryUsage() >= empty);
+    CHECK(store.memoryUsage() < 100 * 1000);
+    CHECK(store.verifyIntegrity());
+}
+
+void memoryAfterExpiry()
+{
+    StorageEngine::TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    store.set("keep", "v");
+    const std::size_t base = store.memoryUsage();
+    store.set("a", std::string(500, 'a'), std::chrono::seconds{1});
+    store.set("b", std::string(500, 'b'), std::chrono::seconds{1});
+    CHECK(store.memoryUsage() > base + 1000);
+    now += std::chrono::seconds{1};
+    // Not yet removed: still counted as memory, no longer as data.
+    CHECK(store.memoryUsage() > base + 1000);
+    CHECK(store.memoryEstimate().dataBytes == 4 + 1);
+    CHECK(store.get("a") == std::nullopt); // lazy removal frees a
+    CHECK(store.memoryUsage() > base + 500);
+    CHECK(store.removeExpired(10) == 1); // active removal frees b
+    CHECK(store.memoryUsage() == base);
+    CHECK(store.verifyIntegrity());
+}
+
+void unlimitedByDefaultAndLimitValidation()
+{
+    StorageEngine store;
+    CHECK(!store.maxMemory());
+    store.set("big", std::string(1 << 20, 'x'));
+    CHECK(store.exists("big"));
+    CHECK_THROWS_AS(store.setMaxMemory(0), std::invalid_argument);
+    CHECK(!store.maxMemory());
+    store.setMaxMemory(std::size_t{100'000'000});
+    CHECK(store.maxMemory() == std::size_t{100'000'000});
+    store.setMaxMemory(std::nullopt);
+    CHECK(!store.maxMemory());
+    CHECK(store.stats().evictedKeys == 0);
+}
+
+void evictsLeastRecentlyUsedFirst()
+{
+    StorageEngine store = fullStore(5);
+    store.set("new", "value");
+    CHECK(!store.exists("k0")); // the oldest key went
+    for (const char* key : {"k1", "k2", "k3", "k4", "new"}) {
+        CHECK(store.exists(key));
+    }
+    CHECK(store.stats().evictedKeys == 1);
+    CHECK(store.memoryUsage() <= *store.maxMemory());
+    store.set("newer", "value");
+    CHECK(!store.exists("k1"));
+    CHECK(store.stats().evictedKeys == 2);
+    CHECK(store.verifyIntegrity());
+}
+
+void getMakesAKeyRecent()
+{
+    StorageEngine store = fullStore(5);
+    CHECK(store.get("k0") == "value"); // k0 becomes the most recent
+    store.set("new", "value");
+    CHECK(store.exists("k0"));
+    CHECK(!store.exists("k1"));
+    // EXISTS, TTL and version do not refresh recency: k2 is evicted next.
+    CHECK(store.exists("k2"));
+    (void)store.ttl("k2");
+    (void)store.version("k2");
+    store.set("newer", "value");
+    CHECK(!store.exists("k2"));
+    CHECK(store.verifyIntegrity());
+}
+
+void writesMakeAKeyRecentWithoutDuplicates()
+{
+    StorageEngine store = fullStore(5);
+    store.set("k0", "VALUE"); // same size: overwrite in place, now most recent
+    CHECK(store.size() == 5);
+    CHECK(store.verifyIntegrity()); // one recency node per key
+    CHECK(store.stats().evictedKeys == 0);
+    store.set("new", "value");
+    CHECK(store.get("k0") == "VALUE");
+    CHECK(!store.exists("k1"));
+    // A failed write does not refresh recency.
+    store.set("k2", "text!");
+    store.set("k3", "value");
+    store.set("k4", "value");
+    store.set("new", "value");
+    store.set("k0", "value"); // order now (old to new): k2 k3 k4 new k0
+    CHECK(store.incrementBy("k2", 1) == IncrementResult{IncrementError::NotAnInteger});
+    store.set("newer", "value");
+    CHECK(!store.exists("k2"));
+    CHECK(store.verifyIntegrity());
+}
+
+void deletedAndExpiredKeysLeaveTheRecencyList()
+{
+    StorageEngine::TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    store.set("a", "value", std::chrono::seconds{1});
+    store.set("b", "value");
+    store.set("c", "value");
+    store.set("d", "value");
+    store.setMaxMemory(store.memoryUsage());
+    CHECK(store.remove("d"));
+    CHECK(store.verifyIntegrity());
+    now += std::chrono::seconds{1};
+    // a has expired: removing it (not evicting b) makes room.
+    store.set("e", "value");
+    store.set("f", "value");
+    CHECK(store.exists("b"));
+    CHECK(store.stats().expiredKeys == 1);
+    CHECK(store.stats().evictedKeys == 0);
+    CHECK(store.verifyIntegrity());
+    store.clear();
+    CHECK(store.verifyIntegrity());
+    CHECK(store.size() == 0);
+}
+
+void oversizedEntryIsRejectedUnchanged()
+{
+    StorageEngine store = fullStore(5);
+    const std::size_t limit = *store.maxMemory();
+    const auto version = store.version("k0");
+    bool thrown = false;
+    try {
+        store.set("huge", std::string(limit, 'x'));
+    } catch (const MemoryLimitError& e) {
+        thrown = true;
+        CHECK(e.limit() == limit);
+        CHECK(e.needed() > limit);
+    }
+    CHECK(thrown);
+    // Nothing was written and nothing was evicted.
+    CHECK(!store.exists("huge"));
+    CHECK(store.size() == 5);
+    CHECK(store.stats().evictedKeys == 0);
+    CHECK(store.version("k0") == version);
+    // An oversized update keeps the old value.
+    CHECK_THROWS_AS(store.set("k0", std::string(limit, 'x')), MemoryLimitError);
+    CHECK(store.get("k0") == "value");
+    CHECK_THROWS_AS(store.set("k1", std::string(limit, 'x'), std::chrono::seconds{5}), MemoryLimitError);
+    CHECK(store.ttl("k1").status == TtlStatus::NoExpiry);
+    CHECK(store.size() == 5);
+    CHECK(store.verifyIntegrity());
+    // A later write still works and uses the next version.
+    store.set("k0", "other");
+    CHECK(store.version("k0") > version);
+}
+
+void updatedKeyIsNeverEvictedForItself()
+{
+    StorageEngine store = fullStore(5);
+    // k0 is the least recently used key and grows: others go, not k0.
+    store.set("k0", std::string(200, 'x'));
+    CHECK(store.get("k0") == std::string(200, 'x'));
+    CHECK(store.stats().evictedKeys >= 1);
+    CHECK(!store.exists("k1"));
+    CHECK(store.memoryUsage() <= *store.maxMemory());
+    CHECK(store.verifyIntegrity());
+}
+
+void msetIsAllOrNothingUnderTheLimit()
+{
+    StorageEngine store = fullStore(5);
+    const std::size_t limit = *store.maxMemory();
+    // A batch that cannot fit even alone: nothing written, nothing evicted.
+    CHECK_THROWS_AS(store.setMany({{"x", "1"}, {"y", std::string(limit, 'y')}}), MemoryLimitError);
+    CHECK(!store.exists("x"));
+    CHECK(store.size() == 5);
+    CHECK(store.stats().evictedKeys == 0);
+    CHECK(store.verifyIntegrity());
+    // A batch that fits after evictions: it never evicts its own keys, even
+    // the least recently used one (k0).
+    store.setMany({{"k0", "value"}, {"x", "value"}, {"y", "value"}});
+    CHECK(store.exists("k0") && store.exists("x") && store.exists("y"));
+    CHECK(!store.exists("k1") && !store.exists("k2"));
+    CHECK(store.stats().evictedKeys == 2);
+    // Duplicate keys are planned once, with their last value.
+    store.setMany({{"z", std::string(limit, 'z')}, {"z", "value"}});
+    CHECK(store.get("z") == "value");
+    CHECK(store.memoryUsage() <= limit);
+    CHECK(store.verifyIntegrity());
+}
+
+void incrementAndExpireUnderTheLimit()
+{
+    StorageEngine::TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    for (int i = 0; i < 5; ++i) {
+        store.set("k" + std::to_string(i), "1");
+    }
+    store.setMaxMemory(store.memoryUsage());
+    // A new counter needs a new entry: the least recently used key goes.
+    CHECK(store.incrementBy("counter", 1) == IncrementResult{std::int64_t{1}});
+    CHECK(!store.exists("k0"));
+    // An expiry record needs memory too.
+    CHECK(store.expire("k4", std::chrono::seconds{10}));
+    CHECK(!store.exists("k1"));
+    CHECK(store.ttl("k4").status == TtlStatus::Expiring);
+    CHECK(store.stats().evictedKeys == 2);
+    CHECK(store.memoryUsage() <= *store.maxMemory());
+    CHECK(store.verifyIntegrity());
+}
+
+void loweringTheLimitEvictsAtOnce()
+{
+    StorageEngine store;
+    for (int i = 0; i < 10; ++i) {
+        store.set("k" + std::to_string(i), "value");
+    }
+    const std::size_t full = store.memoryUsage();
+    store.setMaxMemory(full - 1);
+    CHECK(store.size() == 9);
+    CHECK(!store.exists("k0"));
+    CHECK(store.memoryUsage() <= full - 1);
+    store.setMaxMemory(1); // below the bucket array: every key goes
+    CHECK(store.size() == 0);
+    CHECK(store.stats().evictedKeys == 10);
+    CHECK_THROWS_AS(store.set("a", "b"), MemoryLimitError);
+    store.setMaxMemory(std::nullopt);
+    store.set("a", "b");
+    CHECK(store.verifyIntegrity());
+}
+
+void copiesKeepRecencyAndLimit()
+{
+    StorageEngine store = fullStore(5);
+    CHECK(store.get("k0") == "value"); // order: k1 k2 k3 k4 k0
+    StorageEngine copy = store;
+    CHECK(copy.maxMemory() == store.maxMemory());
+    CHECK(copy.verifyIntegrity());
+    copy.set("new", "value");
+    CHECK(!copy.exists("k1"));
+    CHECK(copy.exists("k0"));
+    CHECK(store.exists("k1")); // the original is independent
+    StorageEngine moved = std::move(copy);
+    CHECK(moved.verifyIntegrity());
+    CHECK(copy.verifyIntegrity()); // NOLINT(bugprone-use-after-move): empty and usable
+    CHECK(!copy.maxMemory());
+}
+
+void randomOperationsKeepInvariants()
+{
+    // Deterministic pseudo-random mix of every operation under a tight
+    // limit, checking all invariants after each step.
+    StorageEngine::TimePoint now{};
+    StorageEngine store([&now] { return now; });
+    store.setMaxMemory(std::size_t{6000});
+    std::uint32_t seed = 12345;
+    const auto next = [&seed](std::uint32_t bound) {
+        seed = seed * 1103515245U + 12345U;
+        return (seed >> 16U) % bound;
+    };
+    std::uint64_t lastVersion = 0;
+    bool ok = true;
+    for (int step = 0; step < 20'000 && ok; ++step) {
+        const std::string key = "k" + std::to_string(next(60));
+        const std::string value(next(40), 'v');
+        try {
+            switch (next(10)) {
+            case 0: store.set(key, value); break;
+            case 1: store.set(key, value, std::chrono::seconds{1 + next(5)}); break;
+            case 2: store.setMany({{key, value}, {"k" + std::to_string(next(60)), value}}); break;
+            case 3: (void)store.get(key); break;
+            case 4: (void)store.incrementBy(key, 1); break;
+            case 5: store.remove(key); break;
+            case 6: store.expire(key, std::chrono::seconds{1 + next(5)}); break;
+            case 7: store.persist(key); break;
+            case 8: now += std::chrono::milliseconds{next(1500)}; break;
+            default: store.removeExpired(next(5)); break;
+            }
+        } catch (const MemoryLimitError&) {
+            // Possible only for entries larger than the limit; not here.
+            ok = false;
+        }
+        if (const auto version = store.version(key); version && *version > lastVersion) {
+            lastVersion = *version;
+        }
+        ok = ok && store.verifyIntegrity() && store.memoryUsage() <= 6000;
+    }
+    CHECK(ok);
+    CHECK(store.stats().evictedKeys > 0);
+    CHECK(store.stats().expiredKeys > 0);
+}
+
+// Inserting can grow the hash table's bucket array, which counts toward the
+// limit. A write that succeeds must never leave usage above the limit, even
+// for limits so small that only the written keys and the buckets fit.
+void successfulWritesNeverExceedTheLimit()
+{
+    using namespace std::chrono_literals;
+    std::size_t violations = 0;
+    std::size_t successes = 0;
+    for (std::size_t limit = 40; limit < 4000; limit += 13) {
+        for (int kind = 0; kind < 4; ++kind) {
+            StorageEngine store;
+            store.setMaxMemory(limit);
+            for (int i = 0; i < 60; ++i) {
+                const std::string key = "k" + std::to_string(i);
+                try {
+                    switch (kind) {
+                    case 0: store.set(key, "v"); break;
+                    case 1: store.set(key, "v", 60s); break;
+                    case 2: store.setMany({{key + "a", "1"}, {key + "b", "2"}, {key + "c", "3"}}); break;
+                    default: (void)store.incrementBy(key, 1); break;
+                    }
+                } catch (const MemoryLimitError&) {
+                    continue;
+                }
+                ++successes;
+                if (store.memoryUsage() > limit) {
+                    ++violations;
+                }
+            }
+            CHECK(store.verifyIntegrity());
+        }
+    }
+    CHECK(violations == 0);
+    CHECK(successes > 0);
+}
+
+void parsesMemoryLimitSettings()
+{
+    using miniredis::storage::parseMemoryLimit;
+    const auto bytes = [](const std::string& text) { return parseMemoryLimit(text).bytes; };
+    CHECK(parseMemoryLimit("1048576").valid);
+    CHECK(bytes("1048576") == std::size_t{1048576});
+    CHECK(bytes("100b") == std::size_t{100});
+    CHECK(bytes("512kb") == std::size_t{512 * 1024});
+    CHECK(bytes("64MB") == std::size_t{64} * 1024 * 1024);
+    CHECK(bytes(" 1gb ") == std::size_t{1024} * 1024 * 1024);
+    // No limit.
+    for (const char* none : {"0", "", "   ", "0mb"}) {
+        CHECK(parseMemoryLimit(none).valid);
+        CHECK(!parseMemoryLimit(none).bytes);
+    }
+    for (const char* bad : {"-1", "1.5mb", "ten", "10 mb", "10tb", "mb", "+5", "99999999999999999999",
+                            "18446744073709551615gb"}) {
+        const auto setting = parseMemoryLimit(bad);
+        CHECK(!setting.valid);
+        CHECK(!setting.error.empty());
+    }
+}
 } // namespace
 
 int main()
@@ -852,6 +1590,40 @@ int main()
         {"setMany: last duplicate wins", setManyLastDuplicateWins},
         {"setMany rejects the whole batch", setManyRejectsWholeBatch},
         {"setMany with no pairs and many pairs", setManyEmptyAndLarge},
+        {"expire existing and missing keys", expireExistingAndMissingKeys},
+        {"ttl reports status and remaining time", ttlReportsStatusAndRemainingTime},
+        {"key expires exactly at its deadline", keyExpiresExactlyAtItsDeadline},
+        {"expired keys behave as missing everywhere", expiredKeysBehaveAsMissingEverywhere},
+        {"persist removes expiry", persistRemovesExpiry},
+        {"set with ttl, plain writes clear it", setWithTtlAndPlainWritesClearingIt},
+        {"invalid ttls are rejected without changes", invalidTtlsAreRejectedWithoutChanges},
+        {"increment keeps expiry, expired key restarts", incrementKeepsExpiryAndRestartsExpiredKeys},
+        {"lazy expiry removes on access", lazyExpiryRemovesOnAccess},
+        {"active expiry is bounded and ordered", activeExpiryIsBoundedAndOrdered},
+        {"writes reclaim a batch of expired keys", writesReclaimABatchOfExpiredKeys},
+        {"expiry and clear", expiryAndClear},
+        {"expiry version policy", expiryVersionPolicy},
+        {"copies and moves keep expiry", copiesAndMovesKeepExpiry},
+        {"empty time source is rejected", emptyTimeSourceIsRejected},
+        {"memory of an empty store", memoryOfEmptyStore},
+        {"memory follows writes and deletes", memoryFollowsWritesAndDeletes},
+        {"memory follows metadata and failed writes", memoryFollowsMetadataAndCounters},
+        {"memory after clear", memoryAfterClearAndFlush},
+        {"memory after expiry", memoryAfterExpiry},
+        {"unlimited by default, limit validation", unlimitedByDefaultAndLimitValidation},
+        {"evicts least recently used first", evictsLeastRecentlyUsedFirst},
+        {"get makes a key recent", getMakesAKeyRecent},
+        {"writes make a key recent without duplicates", writesMakeAKeyRecentWithoutDuplicates},
+        {"deleted and expired keys leave the recency list", deletedAndExpiredKeysLeaveTheRecencyList},
+        {"oversized entry is rejected unchanged", oversizedEntryIsRejectedUnchanged},
+        {"updated key is never evicted for itself", updatedKeyIsNeverEvictedForItself},
+        {"MSET is all or nothing under the limit", msetIsAllOrNothingUnderTheLimit},
+        {"increment and expire under the limit", incrementAndExpireUnderTheLimit},
+        {"lowering the limit evicts at once", loweringTheLimitEvictsAtOnce},
+        {"copies keep recency and limit", copiesKeepRecencyAndLimit},
+        {"random operations keep invariants", randomOperationsKeepInvariants},
+        {"successful writes never exceed the limit", successfulWritesNeverExceedTheLimit},
+        {"parses memory limit settings", parsesMemoryLimitSettings},
     };
 
     std::size_t failedTests = 0;

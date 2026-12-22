@@ -1,11 +1,14 @@
 #include "processor/CommandProcessor.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -25,8 +28,48 @@ using miniredis::parser::CommandInfo;
 using miniredis::parser::CommandType;
 using miniredis::storage::IncrementError;
 using miniredis::storage::IncrementResult;
+using miniredis::storage::StorageEngine;
+using miniredis::storage::TtlStatus;
 
 constexpr std::string_view kNil = "(nil)";
+
+// Parses an expiry argument (EXPIRE key seconds, SET ... EX seconds): a
+// base-10 whole number from 1 to StorageEngine::kMaxTtl seconds, nothing
+// else. Zero and negative values are rejected rather than deleting the key,
+// so a mistyped number never destroys data.
+std::optional<std::chrono::seconds> parseTtlSeconds(const std::string& text)
+{
+    std::int64_t value = 0;
+    const char* const end = text.data() + text.size();
+    const auto [ptr, error] = std::from_chars(text.data(), end, value);
+    if (text.empty() || error != std::errc{} || ptr != end || value < 1 ||
+        value > StorageEngine::kMaxTtl.count()) {
+        return std::nullopt;
+    }
+    return std::chrono::seconds{value};
+}
+
+std::string invalidTtlMessage()
+{
+    return "Invalid expire time: must be a whole number of seconds from 1 to " +
+           std::to_string(StorageEngine::kMaxTtl.count()) + '.';
+}
+
+// used / limit as a percentage with one decimal ("12.5"), in integer
+// arithmetic so the output never depends on locale or float formatting.
+// Truncated, not rounded: 99.96 % shows as 99.9 rather than 100.0.
+std::string percentText(std::size_t used, std::size_t limit)
+{
+    const auto tenths = static_cast<std::uint64_t>(used) * 1000U / static_cast<std::uint64_t>(limit);
+    return std::to_string(tenths / 10U) + '.' + std::to_string(tenths % 10U);
+}
+
+std::string memoryLimitMessage(const miniredis::storage::MemoryLimitError& e)
+{
+    return "Out of memory: this write needs an estimated " + std::to_string(e.needed()) +
+           " bytes, more than max_memory_bytes (" + std::to_string(e.limit()) +
+           ") even after evicting every other key. Nothing was changed.";
+}
 
 CommandResult success(std::string message)
 {
@@ -128,15 +171,65 @@ CommandResult CommandProcessor::execute(const Command& command)
     if (auto problem = validate(command)) {
         return std::move(*problem);
     }
+    // A write the memory limit cannot accommodate is an expected outcome,
+    // reported like any other refused command. The engine guarantees it
+    // changed nothing.
+    try {
+        return dispatch(command);
+    } catch (const miniredis::storage::MemoryLimitError& e) {
+        return error(memoryLimitMessage(e));
+    }
+}
 
+CommandResult CommandProcessor::dispatch(const Command& command)
+{
     // From here on the argument count is known to be correct, so indexing
     // the arguments vector is safe.
     const auto& args = command.arguments;
 
     switch (command.type) {
     case CommandType::SET:
+        if (args.size() == 4) {
+            // SET key value EX seconds. Everything is checked before the
+            // write, so a bad option never creates or changes the key.
+            if (args[2] != "EX") {
+                return error("Unknown SET option '" + args[2] + "'. Usage: SET key value [EX seconds]");
+            }
+            const auto ttl = parseTtlSeconds(args[3]);
+            if (!ttl) {
+                return error(invalidTtlMessage());
+            }
+            storage_.set(args[0], args[1], *ttl);
+            return success("OK");
+        }
         storage_.set(args[0], args[1]);
         return success("OK");
+
+    case CommandType::EXPIRE: {
+        const auto ttl = parseTtlSeconds(args[1]);
+        if (!ttl) {
+            return error(invalidTtlMessage());
+        }
+        return success(storage_.expire(args[0], *ttl) ? "1" : "0");
+    }
+
+    case CommandType::TTL: {
+        const auto info = storage_.ttl(args[0]);
+        switch (info.status) {
+        case TtlStatus::Missing:
+            return success("-2");
+        case TtlStatus::NoExpiry:
+            return success("-1");
+        case TtlStatus::Expiring:
+            // Rounded up: a key that still exists always reports at least 1,
+            // and right after EXPIRE k 60 it reports 60.
+            return success(std::to_string(std::chrono::ceil<std::chrono::seconds>(info.remaining).count()));
+        }
+        return error("Unknown TTL status.");
+    }
+
+    case CommandType::PERSIST:
+        return success(storage_.persist(args[0]) ? "1" : "0");
 
     case CommandType::GET:
         // An empty stored value comes back as an engaged optional holding "",
@@ -186,16 +279,19 @@ CommandResult CommandProcessor::execute(const Command& command)
 
     case CommandType::MGET: {
         // One numbered line per requested key, in the order given. A missing
-        // key shows (nil); an empty value shows nothing after "N) ".
+        // key shows (nil); an empty value shows nothing after "N) ". All
+        // values are read in one engine call, so they belong together even
+        // while other threads write.
+        const auto values = storage_.getMany(args);
         std::string text;
-        for (std::size_t i = 0; i < args.size(); ++i) {
+        for (std::size_t i = 0; i < values.size(); ++i) {
             if (i > 0) {
                 text += '\n';
             }
             text += std::to_string(i + 1);
             text += ") ";
-            if (const auto value = storage_.get(args[i])) {
-                text += *value;
+            if (values[i]) {
+                text += *values[i];
             } else {
                 text += kNil;
             }
@@ -215,14 +311,24 @@ CommandResult CommandProcessor::execute(const Command& command)
     }
 
     case CommandType::INFO: {
-        // Only figures the engine really has; the memory figure is labelled
-        // as an estimate in its field name.
-        const auto memory = storage_.memoryEstimate();
+        // Only figures the engine really tracks, read in one stats() call so
+        // they belong together. Memory figures are estimates, as their field
+        // names say; see StorageEngine::memoryUsage.
+        const auto stats = storage_.stats();
         std::string text = "name:MiniRedis\nversion:";
         text += MINIREDIS_VERSION;
-        text += "\nkeys:" + std::to_string(storage_.size());
-        text += "\ndata_bytes:" + std::to_string(memory.dataBytes);
-        text += "\nestimated_memory_bytes:" + std::to_string(memory.estimatedBytes);
+        text += "\nkeys:" + std::to_string(stats.keys);
+        text += "\nexpiring_keys:" + std::to_string(stats.expiringKeys);
+        text += "\nexpired_keys:" + std::to_string(stats.expiredKeys);
+        text += "\nevicted_keys:" + std::to_string(stats.evictedKeys);
+        text += "\ndata_bytes:" + std::to_string(stats.dataBytes);
+        text += "\nestimated_memory_bytes:" + std::to_string(stats.memoryBytes);
+        // 0 means no limit.
+        text += "\nmax_memory_bytes:" + std::to_string(stats.maxMemoryBytes.value_or(0));
+        if (stats.maxMemoryBytes) {
+            text += "\nmemory_usage_percent:" + percentText(stats.memoryBytes, *stats.maxMemoryBytes);
+        }
+        text += "\neviction_policy:lru";
         text += "\ncommands:" + std::to_string(miniredis::parser::commandTable().size());
         return success(std::move(text));
     }

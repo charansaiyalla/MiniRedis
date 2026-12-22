@@ -165,7 +165,7 @@ void invalidCommands()
     CHECK(output == transcript({
                         "Error: Unknown command 'FLY'. Type HELP for a list of commands.\n",
                         "Error: Wrong number of arguments for GET: expected 1, got 0. Usage: GET key\n",
-                        "Error: SET requires a value after the key. Usage: SET key value\n",
+                        "Error: SET requires a value after the key. Usage: SET key value [EX seconds]\n",
                         "Error: Wrong number of arguments for SIZE: expected 0, got 1. Usage: SIZE\n",
                     }));
     CHECK(session.storage.size() == 0);
@@ -445,7 +445,7 @@ void crlfEdgeCases()
     expected += kPrompt + "OK\n";
     expected += kPrompt + "Mini\n";
     expected += kPrompt;
-    expected += kPrompt + "Error: SET requires a value after the key. Usage: SET key value\n";
+    expected += kPrompt + "Error: SET requires a value after the key. Usage: SET key value [EX seconds]\n";
     expected += kPrompt + "OK\n";
     expected += kPrompt + "\n";
     expected += kPrompt + "OK\n";

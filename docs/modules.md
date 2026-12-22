@@ -2,7 +2,7 @@
 
 This is a reference for each module as currently implemented. Signatures are copied from the public headers. Helpers in unnamed namespaces are internal to their `.cpp` file and are described only where they explain behaviour. For how the modules fit together, see [architecture.md](architecture.md); for the user-visible command syntax, see [commands.md](commands.md).
 
-All modules are compiled into the static library target `miniredis_core` (see `CMakeLists.txt`). Include paths are relative to `include/`, for example `#include "storage/StorageEngine.hpp"`.
+The four modules, the expiry worker and the thread pool are compiled into the static library target `miniredis_core` (see `CMakeLists.txt`); the networking code is in `miniredis_net` ([Networking](#networking)). Include paths are relative to `include/`, for example `#include "storage/StorageEngine.hpp"`.
 
 ---
 
@@ -10,51 +10,91 @@ All modules are compiled into the static library target `miniredis_core` (see `C
 
 | | |
 |---|---|
-| Header | `include/storage/StorageEngine.hpp` |
-| Source | `src/storage/StorageEngine.cpp` |
+| Headers | `include/storage/StorageEngine.hpp`, `include/storage/ExpiryWorker.hpp`, `include/storage/MemoryLimit.hpp` |
+| Sources | `src/storage/StorageEngine.cpp`, `src/storage/ExpiryWorker.cpp`, `src/storage/MemoryLimit.cpp` |
 | Namespace | `miniredis::storage` |
-| Main type | `class StorageEngine` |
-| Dependencies | Standard library only (`<unordered_map>`, `<string>`, `<optional>`, `<variant>`, `<charconv>`, `<stdexcept>`) |
+| Main types | `class StorageEngine`, `class ExpiryWorker`, `parseMemoryLimit` |
+| Dependencies | Standard library only (containers, `<chrono>`, `<mutex>`, `<thread>`, `<functional>`, `<charconv>`); `miniredis_core` links the platform thread library (`Threads::Threads`) |
 
 ```cpp
 enum class IncrementError { NotAnInteger, Overflow };
 using IncrementResult = std::variant<std::int64_t, IncrementError>;
+enum class TtlStatus { Missing, NoExpiry, Expiring };
+struct TtlInfo { TtlStatus status; std::chrono::steady_clock::duration remaining; };
+class MemoryLimitError : public std::runtime_error { /* limit(), needed() */ };
 
 class StorageEngine {
 public:
+    using Clock = std::chrono::steady_clock;
+    using TimePoint = Clock::time_point;
+    using TimeSource = std::function<TimePoint()>;
+    static constexpr std::chrono::seconds kMaxTtl{3'153'600'000}; // 100 years
+
+    StorageEngine();                          // uses steady_clock::now
+    explicit StorageEngine(TimeSource now);   // for tests; throws if empty
+    // copyable and movable (each locks the source)
+
     void set(const std::string& key, const std::string& value);
+    void set(const std::string& key, const std::string& value, std::chrono::milliseconds ttl);
     void setMany(const std::vector<std::pair<std::string, std::string>>& pairs);
     [[nodiscard]] std::optional<std::string> get(const std::string& key) const;
+    [[nodiscard]] std::vector<std::optional<std::string>> getMany(const std::vector<std::string>& keys) const;
     [[nodiscard]] IncrementResult incrementBy(const std::string& key, std::int64_t delta);
     bool remove(const std::string& key);
     [[nodiscard]] bool exists(const std::string& key) const;
     [[nodiscard]] std::optional<std::uint64_t> version(const std::string& key) const;
+    bool expire(const std::string& key, std::chrono::milliseconds ttl);
+    [[nodiscard]] TtlInfo ttl(const std::string& key) const;
+    bool persist(const std::string& key);
+    std::size_t removeExpired(std::size_t maxKeys);
     [[nodiscard]] std::size_t size() const;
     void clear();
-    // plus entries() and memoryEstimate(), used by the HTTP service and INFO
+    [[nodiscard]] std::vector<std::pair<std::string, std::string>> entries() const;
+
+    void setMaxMemory(std::optional<std::size_t> bytes);
+    [[nodiscard]] std::optional<std::size_t> maxMemory() const;
+    [[nodiscard]] std::size_t memoryUsage() const;
+    [[nodiscard]] MemoryEstimate memoryEstimate() const;   // {dataBytes, estimatedBytes}
+    [[nodiscard]] Stats stats() const;   // keys, expiringKeys, expiredKeys, evictedKeys,
+                                         // dataBytes, memoryBytes, maxMemoryBytes
+    [[nodiscard]] bool verifyIntegrity() const;
 private:
     struct Entry {
         std::string value;
         std::uint64_t version = 0;
+        std::optional<ExpiryIndex::iterator> expiry;  // position in the expiry index
+        RecencyList::iterator recency;                // position in the LRU list
     };
-    std::unordered_map<std::string, Entry> data_;
-    std::uint64_t lastVersion_ = 0;
+    mutable std::mutex mutex_;
+    // data_ (unordered_map), expiries_ (multimap by deadline), recency_ (list),
+    // running memory totals, counters, the limit and the version counter
 };
 ```
 
-**Data structure.** All data is held in one `std::unordered_map<std::string, Entry>`, a hash table with average O(1) insert, lookup and erase. An `Entry` is the value plus its version number. `Entry` is private: callers only ever see values and version numbers, never the map or its nodes. The engine is default-constructible and has no configuration. Copying or moving an engine copies or moves its whole contents, version counter included (compiler-generated special members).
+**Data structure.** All data is held in one `std::unordered_map<std::string, Entry>`, a hash table with average O(1) insert, lookup and erase. An `Entry` is the value, its version number, its position in the expiry index (if it has a TTL) and its position in the LRU list. Both side structures point at the key strings inside the map, which stay valid because `unordered_map` never moves its nodes. `Entry` is private: callers only ever see values, versions and TTLs, never the containers or their nodes. Copying or moving an engine copies or moves its whole contents, including versions, TTLs, LRU order, counters and the limit; the copy rebuilds its own index and list.
 
 | Method | Behaviour |
 |---|---|
-| `set(key, value)` | Inserts the key, or replaces the value of an existing key (`insert_or_assign`, a single lookup). Key and value are copied into the map. The entry gets a new version. |
-| `setMany(pairs)` | Checks every key first; if any is empty, throws `std::invalid_argument` and stores nothing. Otherwise stores the pairs in order, like repeated `set` calls, so a repeated key ends with its last value. Each pair gets its own version. |
-| `get(key)` | Returns `std::optional<std::string>` holding a **copy** of the value, or `std::nullopt` if the key is absent. |
+| `set(key, value)` | Inserts the key, or replaces the value of an existing key, and removes any TTL. Key and value are copied into the map. The entry gets a new version and becomes the most recently used. May evict other keys or throw `MemoryLimitError` (see below). |
+| `set(key, value, ttl)` | The same, and gives the key a TTL. `ttl` must be in (0, `kMaxTtl`], otherwise `std::invalid_argument` and nothing changes. |
+| `setMany(pairs)` | Checks every key first; if any is empty, throws `std::invalid_argument` and stores nothing. Plans the whole batch (distinct keys, last value wins) and makes room for all of it before writing, so it either stores every pair or throws `MemoryLimitError` having stored none. Each pair gets its own version, in order; every written key loses its TTL. |
+| `get(key)` | Returns `std::optional<std::string>` holding a **copy** of the value, or `std::nullopt` if the key is absent or expired. A hit makes the key the most recently used. |
+| `getMany(keys)` | `get` for several keys under one lock, so the result is one consistent snapshot (used by MGET). Hits are refreshed in order. |
 | `incrementBy(key, delta)` | Reads the value as a signed 64-bit decimal integer (a missing key counts as 0), adds `delta` and stores the result as text with a new version. Returns the new value, or `IncrementError::NotAnInteger` / `IncrementError::Overflow`. On an error nothing changes, not even the version counter. |
 | `remove(key)` | Erases the key. Returns `true` if it was present, `false` otherwise. (The user command is `DELETE`; `delete` is a C++ keyword, so the method is called `remove`.) |
-| `exists(key)` | Returns `true` if the key is present. |
+| `exists(key)` | Returns `true` if the key is present and not expired. Does not change LRU order. |
 | `version(key)` | Returns the entry's version, or `std::nullopt` if the key is absent. |
-| `size()` | Returns the number of stored entries (O(1)). |
-| `clear()` | Removes all entries. The version counter is kept, so numbers are not reused. |
+| `expire(key, ttl)` | Gives an existing key a TTL, replacing any earlier one; returns `false` for a missing key. Value and version are unchanged; LRU order is unchanged. Invalid `ttl`: `std::invalid_argument`. |
+| `ttl(key)` | `TtlInfo`: `Missing`, `NoExpiry`, or `Expiring` with the time left (always positive). |
+| `persist(key)` | Removes the TTL; returns `true` only if the key existed and had one. |
+| `removeExpired(maxKeys)` | Active expiry: removes up to `maxKeys` expired keys, earliest deadline first; returns how many. Cost is bounded by `maxKeys`, not by the store's size. |
+| `size()` | Returns the number of live keys: the map's size minus keys that have expired but are not yet removed (O(k) in those keys). |
+| `clear()` | Removes all entries and TTLs. The version counter and the expired/evicted counters are kept. |
+| `entries()` | A copy of every live key-value pair, in unspecified order (used by the HTTP key listing). |
+| `setMaxMemory(bytes)` | Sets (`bytes`) or removes (`std::nullopt`) the memory limit. `0` throws `std::invalid_argument`. Lowering the limit evicts at once until usage fits (as far as possible). |
+| `memoryUsage()`, `memoryEstimate()` | The estimated memory (the figure the limit applies to) and the exact data size of live keys. |
+| `stats()` | All counters in one consistent snapshot, used by INFO and `/api/stats`. |
+| `verifyIntegrity()` | Recomputes the memory totals and cross-checks map, expiry index and LRU list. O(n); for tests. |
 
 **Versions.** The engine has one counter, starting at 0. Every successful write (`set`, each pair of `setMany`, a successful `incrementBy`) increments it and stamps the written entry with the new number, so the first write in a store gets version 1. Reads never change versions, failed writes use no number, and numbers are never reused after `remove` or `clear`. Each engine counts on its own. A 64-bit counter cannot wrap in practice. Versions are not exposed by any command yet; see [design_decisions.md](design_decisions.md#entry-versions).
 
@@ -64,7 +104,19 @@ private:
 - **Empty values** are valid: `set("k", "")` stores an entry, and `get("k")` returns an engaged optional holding `""`. This is distinct from `std::nullopt` (missing key).
 - **Keys and values** are arbitrary byte strings. They are case-sensitive, may contain spaces, special characters and embedded NUL bytes, and are stored exactly as given. All of this is covered by tests at the engine level; the CLI imposes extra limits (see [Parser](#parser)).
 - **Ownership.** The engine owns copies of all keys and values. `get` returns an independent copy, so modifying the returned string does not affect the store (tested). No caller ever holds a reference into the map, so later `set`/`remove`/`clear` calls or rehashing cannot invalidate anything a caller holds.
-- **Thread safety:** none. The class is documented as not thread-safe.
+- **Expiry.** A key is expired when its deadline `<= now()`. Every read checks this, so an expired key is invisible to every method at once; a read that finds one also removes it (lazy expiry), and each write removes up to 20 expired keys (`kExpireBatchPerWrite`). Removal is counted in `expiredKeys`. Writes keep or clear TTLs as listed in [commands.md](commands.md#expiry-ttl).
+- **Memory limit and LRU eviction.** Before a write, the engine computes the memory it would add (minus what it replaces). If that would exceed the limit, it removes expired keys, then evicts keys from the back of the LRU list, skipping the keys being written, and counts them in `evictedKeys`. If the write cannot fit even then, it throws `MemoryLimitError` with nothing written or evicted. `get`, `getMany` and successful writes refresh recency; `exists`, `ttl`, `version`, `expire` and `persist` do not.
+- **Memory model.** Per entry: the map node (`sizeof` of the stored pair plus a next pointer and the cached hash), an LRU list node (two links and a key pointer), an expiry-index node if it has a TTL (four tree words and the stored pair), and heap blocks of length + 1 for a key or value longer than the string's inline buffer (15 characters in libstdc++); plus the bucket array (one pointer per bucket). Running totals are updated on every change, so `memoryUsage()` is O(1).
+- **Logical constness.** `const` methods never change anything a caller can observe through the API, but they may remove expired keys and update LRU order; those members are `mutable`.
+- **Thread safety.** Every public method locks one `std::mutex` for its whole duration, so all of them may be called concurrently and each is atomic, including compound operations (`incrementBy`, `setMany`, `getMany`, eviction, `stats`). Private helpers assume the lock is held. The time source is called with the lock held, so it must be fast, must not throw in practice and must not call back into the engine. Copy and move lock the source; assignment never holds two engine locks at once. Tested in `tests/concurrency/ConcurrencyTest.cpp`.
+
+### ExpiryWorker
+
+`ExpiryWorker(StorageEngine&)` starts a `std::jthread` that, every `interval` (100 ms), calls `removeExpired(batchSize)` (200) up to `maxBatchesPerTick` (10) times, stopping early once a batch comes back short. The engine's lock is released between batches, so a long cleanup does not block other threads. The thread waits on a `std::condition_variable_any` with its stop token, so `stop()` (idempotent) and the destructor end it promptly. Invalid `Options` throw `std::invalid_argument`. The engine must outlive the worker: declare the worker after the engine. Used by `main.cpp` and `MiniRedisService`.
+
+### MemoryLimit
+
+`parseMemoryLimit(std::string_view)` returns `MemoryLimitSetting{valid, bytes, error}` for the value of `MINIREDIS_MAX_MEMORY`: a whole number of bytes with an optional `b`, `kb`, `mb` or `gb` suffix (case-insensitive, 1024-based). Empty, blank or `0` means no limit (`bytes` empty). Anything else, or a value that overflows `std::size_t`, is invalid with an error message. Shared by the CLI and the HTTP server's configuration.
 
 ---
 
@@ -82,6 +134,7 @@ private:
 enum class CommandType {
     SET, GET, DELETE, EXISTS, SIZE, CLEAR, HELP, EXIT,
     PING, INCR, DECR, MGET, MSET, DBSIZE, FLUSHDB, INFO, COMMANDS, QUIT,
+    EXPIRE, TTL, PERSIST,
 };
 
 struct Command {
@@ -103,12 +156,12 @@ public:
 };
 ```
 
-`Command::arguments` holds exactly the operands of the command: `{key, value}` for `SET`; `{key}` for `GET`, `DELETE`, `EXISTS`, `INCR` and `DECR`; the keys in order for `MGET`; `{key, value, key, value, ...}` for `MSET`; and an empty vector for the others.
+`Command::arguments` holds exactly the operands of the command: `{key, value}` for `SET`, or `{key, value, "EX", seconds}` for `SET` with the EX option; `{key, seconds}` for `EXPIRE`; `{key}` for `TTL` and `PERSIST`; `{key}` for `GET`, `DELETE`, `EXISTS`, `INCR` and `DECR`; the keys in order for `MGET`; `{key, value, key, value, ...}` for `MSET`; and an empty vector for the others.
 
 **The command table** (`CommandTable.hpp`). One row per command holds its canonical name, `CommandType`, `ArgumentRule`, usage string and one-line summary. The parser, the processor's validation, `HELP` and `COMMANDS` all read this table, so the rules exist in one place.
 
 ```cpp
-enum class ArgumentRule { None, Key, KeyAndValue, Keys, KeyValuePairs };
+enum class ArgumentRule { None, Key, KeyAndValue, KeyAndArgument, Keys, KeyValuePairs };
 
 struct CommandInfo {
     std::string_view name;    // canonical upper-case spelling
@@ -118,7 +171,7 @@ struct CommandInfo {
     std::string_view summary; // one-line description for HELP
 };
 
-std::span<const CommandInfo> commandTable();          // all 18 rows, in HELP order
+std::span<const CommandInfo> commandTable();          // all 21 rows, in HELP order
 const CommandInfo* findCommand(std::string_view name); // case-insensitive, nullptr if unknown
 const CommandInfo* findCommand(CommandType type);      // nullptr only for a bad cast
 std::string describeArgumentMismatch(ArgumentRule, std::size_t count); // "" if valid
@@ -128,8 +181,9 @@ bool isKeyPosition(ArgumentRule, std::size_t position);
 | Rule | Commands | Valid argument count |
 |---|---|---|
 | `None` | SIZE, DBSIZE, CLEAR, FLUSHDB, PING, INFO, COMMANDS, HELP, QUIT, EXIT | 0 |
-| `Key` | GET, DELETE, EXISTS, INCR, DECR | 1 |
-| `KeyAndValue` | SET | 2 (key, then the rest of the line) |
+| `Key` | GET, DELETE, EXISTS, INCR, DECR, TTL, PERSIST | 1 |
+| `KeyAndValue` | SET | 2 (key, then the rest of the line), or 4 with `EX seconds` |
+| `KeyAndArgument` | EXPIRE | 2 (key, then one more token) |
 | `Keys` | MGET | at least 1 |
 | `KeyValuePairs` | MSET | an even number, at least 2 |
 
@@ -138,7 +192,7 @@ Adding a command means adding a `CommandType`, one table row and its execution i
 **Behaviour of `parse`.** The function is stateless and has no side effects. It never throws for ordinary invalid input; a test checks this for a range of malformed lines.
 
 - **Whitespace.** Tokens are separated by any run of characters for which `std::isspace` is true: space, tab, `\v`, `\f`, `\r`, `\n`. Leading whitespace before the command name is skipped, and trailing whitespace after the last argument of a fixed-arity command is ignored.
-- **Command recognition.** The first token is compared case-insensitively with the 18 names in the command table, so `set`, `Set` and `SET` are all `CommandType::SET`. Only the command name is case-insensitive.
+- **Command recognition.** The first token is compared case-insensitively with the 21 names in the command table, so `set`, `Set` and `SET` are all `CommandType::SET`. Only the command name is case-insensitive.
 - **Case-sensitive arguments.** Keys and values are never changed: `GET User` and `GET user` refer to different keys.
 - **`SET` arguments.**
   - The token after `SET` is the key.
@@ -150,6 +204,14 @@ Adding a command means adding a `CommandType`, one table row and its execution i
   | `SET k  v` (two spaces) | `k` | ` v` (leading space kept) |
   | `SET k v ` (trailing space) | `k` | `v ` (trailing space kept) |
   | `SET k ` (one trailing space) | `k` | `` (empty value) |
+- **`SET ... EX seconds`.** After taking the value as above, the parser scans it backwards: if its last two whitespace-separated words are `EX` (case-insensitive) and one more word, and some non-blank text comes before them, the value is that text (with its own spacing kept, trailing whitespace before `EX` removed) and the command gets four arguments `{key, value, "EX", seconds}`. If nothing comes before `EX`, the error below is returned. In every other case, including `EX` with no number after it, the whole rest of the line is the value, as before. `seconds` is not checked here; the processor validates it.
+
+  | Input | Arguments |
+  |---|---|
+  | `SET s abc EX 300` | `{s, abc, EX, 300}` |
+  | `SET n meet at noon ex 120` | `{n, meet at noon, EX, 120}` |
+  | `SET l value EX` | `{l, value EX}` |
+  | `SET p b PX 10` | `{p, b PX 10}` |
 - **Empty values.** To store an empty value, follow the key with exactly one whitespace character and nothing else. In practice that is `SET key ` with one trailing space; a single tab also works. `SET key` with nothing after the key is an error.
 - **All other commands.** All remaining tokens are collected and their number is checked against the command's `ArgumentRule`. For `MSET` this means a value is a single token: it cannot contain whitespace and cannot be empty (`SET` remains the way to store such values).
 - **Keys through the parser** are whitespace-free tokens and therefore never empty. A key cannot contain whitespace when entered through the parser.
@@ -161,8 +223,9 @@ Adding a command means adding a `CommandType`, one table row and its execution i
 |---|---|
 | Empty or whitespace-only input | `Empty command. Type HELP for a list of commands.` |
 | Unknown first token `X` | `Unknown command 'X'. Type HELP for a list of commands.` (the token is quoted as typed) |
-| `SET` with no key | `SET requires a key and a value. Usage: SET key value` |
-| `SET key` with nothing after the key | `SET requires a value after the key. Usage: SET key value` |
+| `SET` with no key | `SET requires a key and a value. Usage: SET key value [EX seconds]` |
+| `SET key` with nothing after the key | `SET requires a value after the key. Usage: SET key value [EX seconds]` |
+| `SET key EX seconds` with no value before `EX` | `SET requires a value before EX. Usage: SET key value [EX seconds]` |
 | Wrong argument count for `NAME` | `Wrong number of arguments for NAME: expected N, got M. Usage: <usage>` |
 
 The usage strings come from the command table, for example `GET key`, `MGET key [key ...]` and `MSET key value [key value ...]`. In the wrong-count message, `NAME` is always the canonical upper-case name (`get a b` reports `GET`), and `N` is `0`, `1`, `at least 1` or `an even number, at least 2`, depending on the rule.
@@ -208,16 +271,20 @@ private:
 | Command | Storage call | `message` |
 |---|---|---|
 | `SET key value` | `set(key, value)` | `OK` |
+| `SET key value EX seconds` | `set(key, value, ttl)` | `OK`; status `ERROR` with `Invalid expire time: must be a whole number of seconds from 1 to 3153600000.` for a bad number, or `Unknown SET option 'X'. Usage: SET key value [EX seconds]` if a hand-built `Command` has an option other than `EX` |
+| `EXPIRE key seconds` | `expire(key, ttl)` | `1`, or `0` if the key is missing; the same invalid-time error |
+| `TTL key` | `ttl(key)` | Seconds left, rounded up; `-1` without a TTL; `-2` if missing |
+| `PERSIST key` | `persist(key)` | `1` if a TTL was removed, otherwise `0` |
 | `GET key` | `get(key)` | The stored value (possibly empty), or `(nil)` if the key is missing |
 | `DELETE key` | `remove(key)` | `1` if removed, `0` if it was missing |
 | `EXISTS key` | `exists(key)` | `1` or `0` |
 | `MSET k v [k v ...]` | `setMany(pairs)` | `OK` |
-| `MGET k [k ...]` | `get` per key | One line per key, `N) value` or `N) (nil)`, joined with `\n` |
+| `MGET k [k ...]` | `getMany(keys)` (one lock, atomic) | One line per key, `N) value` or `N) (nil)`, joined with `\n` |
 | `INCR key` / `DECR key` | `incrementBy(key, +1 / -1)` | The new value; or status `ERROR` with `Value is not an integer or is out of range.` or `Increment or decrement would overflow.` |
 | `SIZE`, `DBSIZE` | `size()` | The count in decimal, e.g. `3` |
 | `CLEAR`, `FLUSHDB` | `clear()` | `OK` |
 | `PING` | none | `PONG` |
-| `INFO` | `size()`, `memoryEstimate()` | `name`, `version`, `keys`, `data_bytes`, `estimated_memory_bytes` and `commands` lines (see [commands.md](commands.md#info)) |
+| `INFO` | `stats()` (one snapshot) | `name`, `version`, `keys`, `expiring_keys`, `expired_keys`, `evicted_keys`, `data_bytes`, `estimated_memory_bytes`, `max_memory_bytes`, `memory_usage_percent` (only with a limit), `eviction_policy` and `commands` lines (see [commands.md](commands.md#info)) |
 | `COMMANDS` | none | Every usage string from the command table, one per line |
 | `HELP` | none | The help text, generated from the command table (see [commands.md](commands.md#help)) |
 | `QUIT` | none | `Session closed.` with status **`EXIT`** |
@@ -235,7 +302,9 @@ private:
 
 - The argument count is checked before the key.
 - The parser already guarantees valid commands, so these errors are not reachable from the CLI. They protect callers who build `Command` values directly, and they ensure that `StorageEngine`'s `std::invalid_argument` never escapes `execute`.
-- Errors are returned as values; the processor itself throws nothing.
+- TTL seconds are parsed with `std::from_chars` (digits only, no sign, no fraction) and checked against 1…3153600000 before the engine is called, so the engine's `std::invalid_argument` for a bad TTL is never reached either.
+- A write that cannot fit under the memory limit makes the engine throw `MemoryLimitError`; `execute` catches it and returns status `ERROR` with `Out of memory: this write needs an estimated N bytes, more than max_memory_bytes (M) even after evicting every other key. Nothing was changed.`
+- Errors are returned as values; the processor itself throws nothing for these cases.
 - The CLI adds the `Error: ` prefix when displaying an `ERROR` result.
 
 **Implementation notes.**
@@ -301,7 +370,10 @@ private:
 std::ios::sync_with_stdio(false);
 std::cin.tie(nullptr);
 
+// MINIREDIS_MAX_MEMORY, parsed with parseMemoryLimit; invalid -> message on stderr, return 1
 miniredis::storage::StorageEngine storage;
+storage.setMaxMemory(limit.bytes);
+miniredis::storage::ExpiryWorker expiry(storage);   // background expiry thread
 miniredis::parser::Parser parser;
 miniredis::processor::CommandProcessor processor(storage);
 miniredis::cli::CLI cli(parser, processor, std::cin, std::cout);
@@ -314,5 +386,159 @@ return 0;
   - Unsynchronising lets `std::cin`/`std::cout` use their own buffers instead of going through C stdio. MiniRedis never uses C stdio, so output cannot interleave wrongly.
   - Untying `std::cin` from `std::cout` stops every read from forcing a flush. The CLI still flushes the prompt explicitly, so interactive behaviour is unchanged.
   - See [performance.md](performance.md#console-io-optimisation) for the measured effect.
-- **Construction order** follows the dependencies: storage, parser, processor (needs storage), CLI (needs parser and processor). Locals are destroyed in reverse order, so every referenced object outlives the objects that refer to it.
-- **Exit status.** `main` returns `0` after `EXIT`, after `QUIT` and after end of input.
+- **Construction order** follows the dependencies: storage, expiry worker (needs storage), parser, processor (needs storage), CLI (needs parser and processor). Locals are destroyed in reverse order, so every referenced object outlives the objects that refer to it; in particular the worker's thread is stopped and joined before the engine is destroyed.
+- **Memory limit.** `MINIREDIS_MAX_MEMORY` is read before anything is created; see [commands.md](commands.md#memory-limit-and-eviction) for the format.
+- **Exit status.** `main` returns `0` after `EXIT`, after `QUIT` and after end of input, and `1` for an invalid `MINIREDIS_MAX_MEMORY`.
+
+---
+
+## Thread pool
+
+| | |
+|---|---|
+| Header | `include/concurrency/ThreadPool.hpp` |
+| Source | `src/concurrency/ThreadPool.cpp` (in `miniredis_core`) |
+| Namespace | `miniredis::concurrency` |
+| Tests | `tests/concurrency/ThreadPoolTest.cpp` (18) |
+
+```cpp
+class ThreadPoolStopped : public std::runtime_error;
+
+class ThreadPool {
+public:
+    static constexpr std::size_t kDefaultQueueCapacity = 1024;
+    static constexpr std::size_t kMaxDefaultWorkers = 64;
+    static constexpr std::size_t kFallbackWorkers = 4;
+    static std::size_t defaultWorkerCount() noexcept;
+
+    ThreadPool();                                    // defaultWorkerCount() workers
+    explicit ThreadPool(std::size_t workers, std::size_t queueCapacity = kDefaultQueueCapacity);
+    ~ThreadPool();                                   // shutdown()
+
+    template <typename F, typename... Args>
+    auto submit(F&& f, Args&&... args) -> std::future<...>;                 // blocks while full
+    template <typename F, typename... Args>
+    auto trySubmit(F&& f, Args&&... args) -> std::optional<std::future<...>>; // nullopt when full
+
+    void shutdown();
+    std::size_t workerCount() const noexcept;
+    std::size_t queueCapacity() const noexcept;
+    std::size_t queuedTasks() const;
+    bool isShutDown() const;
+};
+```
+
+- **Construction.** `workers` threads start at once. Zero workers or a zero capacity throw `std::invalid_argument`. If a thread cannot be started, the ones already running are joined and the error is rethrown. `defaultWorkerCount()` is `hardware_concurrency()` clamped to 1–64, or 4 when it reports 0.
+- **Tasks.** `f` and `args` are decayed and moved into a `std::packaged_task`; pass `std::ref(x)` to share an object. The future returns the result, or rethrows the task's exception. A throwing task does not affect its worker.
+- **Queue.** One FIFO queue with a fixed capacity. `submit` waits for room (backpressure); `trySubmit` returns `std::nullopt` at once. No accepted task is ever dropped.
+- **Shutdown.** `shutdown()` stops accepting tasks, wakes everyone, lets the workers finish every accepted task (queued ones too) and joins them. It is idempotent and safe from several threads. Afterwards `submit`/`trySubmit` throw `ThreadPoolStopped`; a producer blocked on a full queue wakes and gets the same exception. Calling it from one of the pool's own tasks throws `std::logic_error` and leaves the pool unchanged.
+- **Threads.** Never detached. Idle workers block on a condition variable.
+
+---
+
+## Networking
+
+All networking code is in the static library `miniredis_net` (links `miniredis_service`, and `ws2_32` on Windows), namespace `miniredis::net`. Behaviour, protocol and limits are described in [networking.md](networking.md); this section lists the interfaces.
+
+### Socket (`include/net/Socket.hpp`)
+
+```cpp
+class NetworkError : public std::runtime_error;
+class NetworkSession;            // RAII WSAStartup/WSACleanup (no-op on POSIX)
+enum class IoStatus { Ok, WouldBlock, Closed, Error };
+struct IoResult { IoStatus status; std::size_t bytes; };
+
+class Socket {                   // move-only, closes in its destructor
+public:
+    static Socket listenOn(const std::string& host, std::uint16_t port, int backlog = 128);
+    static Socket connectTo(const std::string& host, std::uint16_t port);
+    std::optional<Socket> accept(IoStatus* why = nullptr);  // why: WouldBlock, Closed (client gone) or Error
+    void setNonBlocking(bool);  void setNoDelay(bool);  void setReceiveTimeout(int ms);
+    std::uint16_t localPort() const;
+    IoResult send(const char*, std::size_t) noexcept;   // one call; may be partial
+    IoResult receive(char*, std::size_t) noexcept;
+    bool sendAll(std::string_view) noexcept;            // blocking sockets
+    void shutdownSend() noexcept;  void shutdownBoth() noexcept;  void close() noexcept;
+};
+int pollSockets(std::vector<PollEntry>& entries, int timeoutMs);   // poll / WSAPoll
+std::pair<Socket, Socket> makeLoopbackPair();                       // wake-up channel
+```
+
+Addresses are resolved with `getaddrinfo` (IPv4 and IPv6). On Windows the listener uses `SO_EXCLUSIVEADDRUSE`, so a second server cannot take a port in use; on POSIX it uses `SO_REUSEADDR`, for fast restarts. Sends never raise SIGPIPE (`MSG_NOSIGNAL` or `SO_NOSIGPIPE`). Interrupted calls (`EINTR`) are retried.
+
+### Line protocol (`include/net/LineProtocol.hpp`)
+
+```cpp
+enum class ResponseStatus { Ok, Error, Bye };
+struct Response { ResponseStatus status; std::string payload; };
+std::string encodeResponse(ResponseStatus, std::string_view payload); // "<STATUS> <len>\r\n<payload>\r\n"
+
+class LineFramer {               // request side
+public:
+    explicit LineFramer(std::size_t maxLineBytes = kDefaultMaxLineBytes);  // 1 MiB
+    bool append(std::string_view bytes);       // false once overflowed
+    std::optional<std::string> nextLine();     // without LF and one trailing CR
+    bool overflowed() const;  bool hasCompleteLine() const;  bool hasPartialLine() const;
+    std::size_t bufferedBytes() const;
+};
+
+class ResponseDecoder {          // client side; throws ProtocolError on bad input
+public:
+    void append(std::string_view bytes);
+    std::optional<Response> next();
+};
+```
+
+`LineFramer` measures the limit on the unterminated tail only, so earlier complete lines in the same read are not counted against it. When a line is too long, the complete lines before it are still returned; then `overflowed()` is true and nothing more is accepted. Only newly appended bytes are scanned, so feeding a long line in small pieces stays linear.
+
+### ConnectionLimiter (`include/net/ConnectionLimiter.hpp`)
+
+`tryAcquire()` returns a move-only `Slot`, or `std::nullopt` when `maxConnections` slots are taken. Destroying the slot frees it. It is lock-free (compare-and-swap) and thread-safe.
+
+### TcpServerConfig (`include/net/TcpServerConfig.hpp`)
+
+```cpp
+struct TcpServerConfig {
+    std::string host = "127.0.0.1";
+    std::uint16_t port = 6380;
+    std::size_t workerCount = 0;          // 0 = ThreadPool::defaultWorkerCount()
+    std::size_t taskQueueCapacity = 1024;
+    std::size_t maxConnections = 1024;
+    std::size_t maxLineBytes = kDefaultMaxLineBytes;
+    std::chrono::milliseconds idleTimeout{0};   // 0 = never
+};
+std::string validate(const TcpServerConfig&);   // "" if valid
+TcpConfigResult tcpConfigFromEnvironment(lookup);  // MINIREDIS_TCP_* variables
+```
+
+### TcpServer (`include/net/TcpServer.hpp`)
+
+```cpp
+using LineHandler = std::function<Response(const std::string& line)>;
+LineHandler serviceLineHandler(server::MiniRedisService&);  // SUCCESS->OK, ERROR->ERR, EXIT->BYE
+
+class TcpServer {
+public:
+    TcpServer(LineHandler, TcpServerConfig);   // std::invalid_argument for a bad config
+    ~TcpServer();                              // stop()
+    std::uint16_t start();                     // bind and serve; NetworkError, or logic_error if repeated
+    void stop();                               // idempotent; not from inside the handler
+    bool running() const;  std::uint16_t port() const;  std::size_t workerCount() const;
+    std::size_t activeConnections() const;
+    std::uint64_t acceptedConnections() const, rejectedConnections() const, commandsProcessed() const;
+};
+```
+
+The line handler runs on worker threads, several at once, so it must be thread-safe. If it throws, the client receives `ERR Internal error: <what>`. Internals (the I/O loop, backpressure, linger on close, shutdown order) are described in [networking.md](networking.md#5-how-the-server-works).
+
+### TcpClient (`include/net/TcpClient.hpp`)
+
+A blocking client: `request(line)` sends one line and returns its `Response`. `sendRaw`, `readResponse` and `waitForClose` support pipelining and protocol tests. An optional receive timeout makes every wait bounded. It is not thread-safe: use one per thread.
+
+### Executables
+
+| Target | Source | Notes |
+|---|---|---|
+| `MiniRedisTcpServer` | `src/tcp_server_main.cpp` | Service + TCP server; `MINIREDIS_TCP_*` and `MINIREDIS_MAX_MEMORY`; stops on SIGINT/SIGTERM |
+| `MiniRedisClient` | `src/client_main.cpp` | `MiniRedisClient [host] [port]`; prompt only when stdin is a terminal; `Error: ` prefix for `ERR`; exits after `BYE` (status 0), on end of input (0) or on a connection error (1) |
+| `MiniRedisServer` | `src/server_main.cpp` | HTTP server and, unless `MINIREDIS_TCP_ENABLED=0`, a TCP server on the same `MiniRedisService` |

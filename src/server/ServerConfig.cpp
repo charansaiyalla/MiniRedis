@@ -4,6 +4,8 @@
 #include <charconv>
 #include <string_view>
 
+#include "storage/MemoryLimit.hpp"
+
 namespace miniredis::server {
 
 namespace {
@@ -71,6 +73,14 @@ ConfigResult configFromEnvironment(
 
     if (const auto origins = lookup("MINIREDIS_ALLOWED_ORIGINS")) {
         config.allowedOrigins = splitOrigins(*origins);
+    }
+
+    if (const auto limit = lookup("MINIREDIS_MAX_MEMORY")) {
+        const auto setting = miniredis::storage::parseMemoryLimit(*limit);
+        if (!setting.valid) {
+            return {std::nullopt, "MINIREDIS_MAX_MEMORY: " + setting.error};
+        }
+        config.maxMemoryBytes = setting.bytes;
     }
 
     return {config, ""};

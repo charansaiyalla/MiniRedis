@@ -124,11 +124,40 @@ describe('keys and stats', () => {
   });
 
   it('parses statistics, with or without process memory', async () => {
-    const stats = { keys: 3, dataBytes: 40, estimatedMemoryBytes: 400, processMemoryBytes: null };
+    const stats = {
+      keys: 3,
+      dataBytes: 40,
+      estimatedMemoryBytes: 400,
+      maxMemoryBytes: null,
+      expiringKeys: 1,
+      expiredKeys: 2,
+      evictedKeys: 0,
+      processMemoryBytes: null,
+    };
     const client = createApiClient('http://server', fakeFetch(200, stats));
     assert.deepEqual(await client.stats(), stats);
     const withMemory = { ...stats, processMemoryBytes: 7_000_000 };
     assert.deepEqual(await createApiClient('http://server', fakeFetch(200, withMemory)).stats(), withMemory);
+    const withLimit = { ...stats, maxMemoryBytes: 1_048_576, evictedKeys: 12 };
+    assert.deepEqual(await createApiClient('http://server', fakeFetch(200, withLimit)).stats(), withLimit);
+  });
+
+  it('rejects statistics with missing or invalid TTL and memory-limit fields', async () => {
+    const stats = {
+      keys: 3,
+      dataBytes: 40,
+      estimatedMemoryBytes: 400,
+      maxMemoryBytes: null,
+      expiringKeys: 1,
+      expiredKeys: 2,
+      evictedKeys: 0,
+      processMemoryBytes: null,
+    };
+    const { evictedKeys: _omitted, ...missing } = stats;
+    for (const bad of [missing, { ...stats, maxMemoryBytes: -1 }, { ...stats, expiredKeys: 'many' }]) {
+      const client = createApiClient('http://server', fakeFetch(200, bad));
+      await assert.rejects(client.stats(), (error: unknown) => error instanceof ApiError);
+    }
   });
 
   it('accepts a healthy server and rejects anything else', async () => {

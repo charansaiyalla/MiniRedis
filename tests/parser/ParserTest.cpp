@@ -507,7 +507,7 @@ void commandTableIsConsistent()
     using miniredis::parser::commandTable;
     using miniredis::parser::findCommand;
     const auto table = commandTable();
-    CHECK(table.size() == 18);
+    CHECK(table.size() == 21);
     for (std::size_t i = 0; i < table.size(); ++i) {
         const auto& info = table[i];
         // Every row is reachable by name and by type, and its usage starts
@@ -533,6 +533,61 @@ void commandTableIsConsistent()
     CHECK(findCommand("nope") == nullptr);
 }
 
+
+// --- TTL commands (Step 3) -------------------------------------------------
+
+void setWithExOption()
+{
+    using T = CommandType;
+    CHECK(isCommand(parse("SET k v EX 10"), T::SET, {"k", "v", "EX", "10"}));
+    CHECK(isCommand(parse("set k v ex 10"), T::SET, {"k", "v", "EX", "10"}));
+    CHECK(isCommand(parse("SET k v Ex 10"), T::SET, {"k", "v", "EX", "10"}));
+    // The value keeps its inner and leading spaces; spaces around EX and
+    // after the seconds are separators.
+    CHECK(isCommand(parse("SET k hello big world EX 5"), T::SET, {"k", "hello big world", "EX", "5"}));
+    CHECK(isCommand(parse("SET k  padded   EX   5  "), T::SET, {"k", " padded", "EX", "5"}));
+    CHECK(isCommand(parse("SET k v\tEX\t5"), T::SET, {"k", "v", "EX", "5"}));
+    // The seconds word is passed through unchecked; the processor checks it.
+    CHECK(isCommand(parse("SET k v EX abc"), T::SET, {"k", "v", "EX", "abc"}));
+    CHECK(isCommand(parse("SET k v EX -5"), T::SET, {"k", "v", "EX", "-5"}));
+    CHECK(isCommand(parse("SET k EX EX 5"), T::SET, {"k", "EX", "EX", "5"}));
+}
+
+void setWithoutExOptionIsUnchanged()
+{
+    using T = CommandType;
+    // Only "EX <word>" as the last two words is the option.
+    CHECK(isCommand(parse("SET k v EX"), T::SET, {"k", "v EX"}));
+    CHECK(isCommand(parse("SET k EX"), T::SET, {"k", "EX"}));
+    CHECK(isCommand(parse("SET k v EX 1 2"), T::SET, {"k", "v EX 1 2"}));
+    CHECK(isCommand(parse("SET k EXPIRE 10"), T::SET, {"k", "EXPIRE 10"}));
+    CHECK(isCommand(parse("SET k v EXX 10"), T::SET, {"k", "v EXX 10"}));
+    CHECK(isCommand(parse("SET k value with spaces"), T::SET, {"k", "value with spaces"}));
+    CHECK(isCommand(parse("SET k "), T::SET, {"k", ""}));
+}
+
+void setExRequiresAValue()
+{
+    CHECK(isError(parse("SET k EX 10"), {"value before EX", "Usage: SET key value [EX seconds]"}));
+    CHECK(isError(parse("SET k   EX 10"), {"value before EX"}));
+    CHECK(isError(parse("SET k\tEX 10"), {"value before EX"}));
+}
+
+void expireTtlPersistArguments()
+{
+    using T = CommandType;
+    CHECK(isCommand(parse("EXPIRE k 10"), T::EXPIRE, {"k", "10"}));
+    CHECK(isCommand(parse("expire  k   abc "), T::EXPIRE, {"k", "abc"}));
+    CHECK(isError(parse("EXPIRE k"), {"EXPIRE", "expected 2, got 1", "Usage: EXPIRE key seconds"}));
+    CHECK(isError(parse("EXPIRE"), {"expected 2, got 0"}));
+    CHECK(isError(parse("EXPIRE k 10 20"), {"expected 2, got 3"}));
+    CHECK(isCommand(parse("TTL k"), T::TTL, {"k"}));
+    CHECK(isCommand(parse("ttl k"), T::TTL, {"k"}));
+    CHECK(isError(parse("TTL"), {"TTL", "expected 1, got 0", "Usage: TTL key"}));
+    CHECK(isError(parse("TTL a b"), {"expected 1, got 2"}));
+    CHECK(isCommand(parse("PERSIST k"), T::PERSIST, {"k"}));
+    CHECK(isError(parse("PERSIST"), {"PERSIST", "expected 1, got 0", "Usage: PERSIST key"}));
+}
 } // namespace
 
 int main()
@@ -585,6 +640,10 @@ int main()
         {"similar but unknown names", similarButUnknownNames},
         {"large MGET and MSET", largeMgetAndMset},
         {"command table is consistent", commandTableIsConsistent},
+        {"SET with the EX option", setWithExOption},
+        {"SET without the EX option is unchanged", setWithoutExOptionIsUnchanged},
+        {"SET EX requires a value", setExRequiresAValue},
+        {"EXPIRE, TTL and PERSIST arguments", expireTtlPersistArguments},
     };
 
     std::size_t failedTests = 0;

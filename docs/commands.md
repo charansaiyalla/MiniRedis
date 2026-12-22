@@ -2,18 +2,24 @@
 
 MiniRedis reads one command per line and writes one reply per command. All output strings below are copied from the source code (`src/parser/CommandTable.cpp`, `src/parser/Parser.cpp`, `src/processor/CommandProcessor.cpp`, `src/cli/CLI.cpp`), and they are checked by the unit and end-to-end tests.
 
-There are 18 commands:
+There are 21 commands:
 
 | Group | Commands |
 |---|---|
 | Single key | [SET](#set), [GET](#get), [DELETE](#delete), [EXISTS](#exists) |
 | Several keys | [MSET](#mset), [MGET](#mget) |
 | Counters | [INCR](#incr), [DECR](#decr) |
+| Expiry (TTL) | [EXPIRE](#expire), [TTL](#ttl), [PERSIST](#persist), and `SET ... EX seconds` |
 | Whole database | [SIZE](#size), [DBSIZE](#dbsize), [CLEAR](#clear), [FLUSHDB](#flushdb) |
 | Information | [PING](#ping), [INFO](#info), [COMMANDS](#commands), [HELP](#help) |
 | Session | [QUIT](#quit), [EXIT](#exit) |
 
 The names follow Redis, but replies are MiniRedis's own plain-text format, not the Redis protocol.
+
+The same commands, with the same output, are available in three places:
+- the CLI (`MiniRedis`), described here;
+- the HTTP API ([api.md](api.md));
+- the TCP server (`MiniRedisTcpServer`, `MiniRedisServer`), where each reply is wrapped in an `OK`/`ERR`/`BYE` frame ([networking.md](networking.md#2-the-line-protocol)).
 
 ## General rules
 
@@ -28,10 +34,12 @@ The names follow Redis, but replies are MiniRedis's own plain-text format, not t
 | `MSET` values | One whitespace-free token each, so they cannot contain spaces and cannot be empty. Use `SET` for such values. |
 | Missing key | `GET` prints `(nil)`; `MGET` prints `(nil)` on that key's line; `DELETE` and `EXISTS` print `0`; `INCR` and `DECR` treat it as `0`. |
 | Errors | Printed as `Error: <message>`. The session continues normally. |
-| Blank lines | Empty or whitespace-only lines are ignored, and the prompt is shown again. |
+| Blank lines | Empty or whitespace-only lines are ignored, and the prompt is shown again. Over TCP they are answered with the "Empty command" error instead, so every request line gets exactly one response. |
 | Line endings | LF and CRLF are both accepted; one trailing `\r` is removed. |
 | End of input | Ends the session cleanly, the same as `EXIT` but without the goodbye message. |
 | Versions | Every stored entry carries an internal version number that each write updates. It is not shown by any command yet (see [design_decisions.md](design_decisions.md#entry-versions)). |
+| Expired keys | A key whose TTL has run out behaves exactly like a missing key for every command, including `SIZE`, `INFO` and the web GUI, from the instant its deadline is reached. See [Expiry](#expiry-ttl). |
+| Memory limit | When `MINIREDIS_MAX_MEMORY` is set, writes may evict least recently used keys, and a write that cannot fit even in an empty store is refused. See [Memory limit and eviction](#memory-limit-and-eviction). |
 
 When typed interactively, a command appears after the prompt `miniredis> `, and the reply is printed on the next line. The examples below show what a terminal displays.
 
@@ -39,15 +47,20 @@ When typed interactively, a command appears after the prompt `miniredis> `, and 
 
 ## SET
 
-**Syntax:** `SET key value`
+**Syntax:** `SET key value [EX seconds]`
 
-Stores `value` under `key`, replacing any existing value.
+Stores `value` under `key`, replacing any existing value **and removing any TTL**. With `EX seconds`, the key also gets a TTL of that many seconds.
 
 - **Arguments:** `key` is a non-empty token. `value` is the rest of the line after one separator, and may be empty or contain spaces.
+- **The EX option:** the line is read as `SET key value EX seconds` only when its **last two words** are `EX` (any case) and one more word, and there is a value before them. Then `seconds` must be a whole number from 1 to 3153600000 (100 years).
+  - Anything else is stored verbatim as before: `SET literal value EX` stores `value EX`, and `SET a b PX 10` stores `b PX 10`. MiniRedis has no other SET options.
+  - Consequence: a value that itself ends with `EX <word>` is read as the option. `SET k foo EX bar` is therefore rejected as an invalid expire time. To store such a value, add a real option after it: `SET k foo EX bar EX 100` stores `foo EX bar` with a TTL of 100 seconds.
 - **Success output:** `OK`, for both a new key and an overwrite.
-- **Errors:**
-  - `SET` alone: `Error: SET requires a key and a value. Usage: SET key value`
-  - `SET key` with nothing after the key: `Error: SET requires a value after the key. Usage: SET key value`
+- **Errors (nothing is changed):**
+  - `SET` alone: `Error: SET requires a key and a value. Usage: SET key value [EX seconds]`
+  - `SET key` with nothing after the key: `Error: SET requires a value after the key. Usage: SET key value [EX seconds]`
+  - `SET key EX 10` (no value before `EX`): `Error: SET requires a value before EX. Usage: SET key value [EX seconds]`
+  - an invalid number of seconds (`0`, `-5`, `1.5`, `abc`, more than 100 years): `Error: Invalid expire time: must be a whole number of seconds from 1 to 3153600000.`
 
 ```
 miniredis> SET user:1 Alice Smith
@@ -61,6 +74,23 @@ miniredis> GET greeting
 ```
 
 In the last example, the first space after `greeting` is the separator. The value is therefore `  hello  world`, starting with two spaces.
+
+```
+miniredis> SET session abc123 EX 300
+OK
+miniredis> TTL session
+300
+miniredis> SET note meet at noon ex 120
+OK
+miniredis> GET note
+meet at noon
+miniredis> SET literal value EX
+OK
+miniredis> GET literal
+value EX
+miniredis> SET k EX 10
+Error: SET requires a value before EX. Usage: SET key value [EX seconds]
+```
 
 ## GET
 
@@ -122,7 +152,8 @@ Stores several key-value pairs in one command, replacing existing values.
 - **Arguments:** one or more pairs. Every key and every value is a single whitespace-free token, so values cannot contain spaces or be empty; use `SET` for those.
 - **Success output:** `OK`.
 - **Duplicates:** if a key appears more than once, the last pair wins.
-- **All or nothing:** an invalid command stores nothing. Each pair gets its own version number, in order.
+- **All or nothing:** an invalid command stores nothing. Each pair gets its own version number, in order. Under a memory limit, MSET either stores every pair (evicting other keys if needed) or, if the pairs cannot fit at all, stores nothing.
+- **TTL:** every key written by MSET loses any TTL it had, as with `SET`.
 - **Errors:** a missing or extra token, for example `Error: Wrong number of arguments for MSET: expected an even number, at least 2, got 3. Usage: MSET key value [key value ...]`. `MSET greeting hello world` is rejected the same way, because `world` counts as a third token.
 
 ```
@@ -190,6 +221,124 @@ miniredis> DECR balance
 -1
 ```
 
+INCR and DECR **keep** a key's TTL: they change the counter, not its lifetime.
+
+## EXPIRE
+
+**Syntax:** `EXPIRE key seconds`
+
+Gives `key` a TTL: it expires `seconds` seconds from now. A TTL that the key already had is replaced.
+
+- **Arguments:** `seconds` is a whole number from 1 to 3153600000 (100 years). `0`, negative numbers, a `+` sign, decimals and text are rejected; MiniRedis does not use `EXPIRE key 0` to delete a key.
+- **Success output:** `1` if the key exists (the TTL was set), `0` if it does not (nothing happens).
+- **The value and its version are not changed**, and EXPIRE does not count as a use of the key for LRU eviction.
+- **Errors (nothing is changed):**
+  - an invalid number of seconds: `Error: Invalid expire time: must be a whole number of seconds from 1 to 3153600000.`
+  - wrong argument count: `Error: Wrong number of arguments for EXPIRE: expected 2, got 1. Usage: EXPIRE key seconds`
+
+```
+miniredis> SET name Charan
+OK
+miniredis> EXPIRE name 60
+1
+miniredis> EXPIRE missing 10
+0
+miniredis> EXPIRE name 0
+Error: Invalid expire time: must be a whole number of seconds from 1 to 3153600000.
+```
+
+## TTL
+
+**Syntax:** `TTL key`
+
+Prints how many seconds are left before `key` expires.
+
+- **Success output:**
+  - the remaining time in whole seconds, **rounded up**, so a key that still exists never shows `0` (a key with 0.4 s left shows `1`);
+  - `-1` if the key exists but has no TTL;
+  - `-2` if the key does not exist (or has just expired).
+- **Errors:** wrong argument count, for example `Error: Wrong number of arguments for TTL: expected 1, got 0. Usage: TTL key`.
+- TTL is a read, but it does not count as a use of the key for LRU eviction.
+
+```
+miniredis> SET session abc123 EX 300
+OK
+miniredis> TTL session
+300
+miniredis> SET name Charan
+OK
+miniredis> TTL name
+-1
+miniredis> TTL missing
+-2
+```
+
+## PERSIST
+
+**Syntax:** `PERSIST key`
+
+Removes the TTL of `key`, so it is kept until deleted.
+
+- **Success output:** `1` if a TTL was removed; `0` if the key has no TTL or does not exist.
+- The value and its version are not changed.
+- **Errors:** wrong argument count, for example `Error: Wrong number of arguments for PERSIST: expected 1, got 0. Usage: PERSIST key`.
+
+```
+miniredis> EXPIRE name 60
+1
+miniredis> PERSIST name
+1
+miniredis> PERSIST name
+0
+miniredis> TTL name
+-1
+```
+
+## Expiry (TTL)
+
+How keys with a TTL behave, for all commands:
+
+| Topic | Behaviour |
+|---|---|
+| When a key expires | At the exact instant its deadline is reached (`deadline <= now`). From then on every command treats it as missing. |
+| Clock | A monotonic clock (`std::chrono::steady_clock`), so changing the system time does not expire keys early or late. |
+| Removal | **Lazy:** a command that finds an expired key removes it. **Active:** every write also removes up to 20 expired keys, and a background thread (`ExpiryWorker`) removes up to 2,000 more every 100 ms (10 batches of 200; any beyond that wait for the next round or are removed lazily). Removal never changes what commands see, only when the memory is reclaimed. |
+| Writes that **remove** a TTL | `SET` without `EX`, `MSET`, `PERSIST` |
+| Writes that **set** a TTL | `SET ... EX seconds`, `EXPIRE` |
+| Writes that **keep** a TTL | `INCR`, `DECR` |
+| Versions | `SET ... EX` creates a new version like any SET. `EXPIRE`, `PERSIST` and expiry itself do not change versions. |
+| Counters | `INFO` shows `expiring_keys` (keys with a TTL now) and `expired_keys` (keys removed because their TTL ran out since the program started). |
+| Persistence | None: data, including TTLs, is lost when the program ends. |
+
+## Memory limit and eviction
+
+By default MiniRedis has **no memory limit**. A limit is set when the program starts, with the environment variable `MINIREDIS_MAX_MEMORY` (the CLI, `MiniRedisServer` and `MiniRedisTcpServer` all read it):
+
+| Value | Meaning |
+|---|---|
+| unset, empty, or `0` | no limit |
+| `1048576` or `1048576b` | 1,048,576 bytes |
+| `512kb`, `64mb`, `1gb` | binary units: 1 kb = 1024 bytes (case-insensitive) |
+| anything else | the program prints an error and exits with code 1 (`MINIREDIS_MAX_MEMORY: invalid memory limit 'abc': expected a whole number of bytes, optionally followed by kb, mb or gb (0 = no limit)`) |
+
+```powershell
+$env:MINIREDIS_MAX_MEMORY = "64mb"; .\build\MiniRedis.exe
+```
+
+The limit applies to `estimated_memory_bytes`, the **estimate** shown by `INFO` (data plus container overhead), not to the memory the operating system reports for the process.
+
+- **Policy: LRU.** When a write would go over the limit, MiniRedis first removes expired keys, then evicts the **least recently used** keys until the write fits. The keys being written are never evicted by their own write.
+- **What counts as a use:** a successful `GET`, `MGET` (each key, in order), `SET`, `MSET`, `INCR` or `DECR`. `EXISTS`, `TTL`, `EXPIRE`, `PERSIST` and failed commands do not change the order.
+- **Writes that cannot fit:** if a write needs more than the limit even after evicting every other key, it is refused and **nothing is changed**:
+
+```
+miniredis> SET big 000...000
+Error: Out of memory: this write needs an estimated 653 bytes, more than max_memory_bytes (400) even after evicting every other key. Nothing was changed.
+```
+
+- **Counters:** `INFO` shows `max_memory_bytes`, `memory_usage_percent` and `evicted_keys`.
+- **Hash-table buckets** count toward the estimate and are never released by deletions, so a very small limit can become impossible to meet once many keys have been stored. See [limitations_and_future_scope.md](limitations_and_future_scope.md).
+
 ## SIZE
 
 **Syntax:** `SIZE`
@@ -218,7 +367,7 @@ miniredis> DBSIZE
 
 **Syntax:** `CLEAR`
 
-Removes all keys.
+Removes all keys, including their TTLs. The `expired_keys` and `evicted_keys` counters are not reset.
 
 - **Success output:** `OK`.
 - **Errors:** any argument, for example `Error: Wrong number of arguments for CLEAR: expected 0, got 1. Usage: CLEAR`.
@@ -262,20 +411,53 @@ Prints basic facts about the database as `field:value` lines:
 |---|---|
 | `name` | Always `MiniRedis` |
 | `version` | The project version from `CMakeLists.txt` (currently `1.0.0`) |
-| `keys` | Number of stored keys (same as `SIZE`) |
+| `keys` | Number of stored keys (same as `SIZE`); expired keys are never counted |
+| `expiring_keys` | Number of those keys that have a TTL |
+| `expired_keys` | Keys removed because their TTL ran out, since the program started |
+| `evicted_keys` | Keys removed to stay within the memory limit, since the program started |
 | `data_bytes` | Total length of all keys and values, in bytes |
-| `estimated_memory_bytes` | An **estimate** of the store's memory, computed from container sizes. It is not measured from the operating system. |
-| `commands` | Number of supported commands (18) |
+| `estimated_memory_bytes` | An **estimate** of the store's memory, computed from container sizes, including TTL and LRU bookkeeping. It is not measured from the operating system. |
+| `max_memory_bytes` | The memory limit, or `0` for no limit |
+| `memory_usage_percent` | `estimated_memory_bytes` as a percentage of the limit, truncated to one decimal. **Only shown when a limit is set.** |
+| `eviction_policy` | Always `lru` |
+| `commands` | Number of supported commands (21) |
+
+All figures are taken at the same moment, so they are consistent with each other.
 
 ```
 miniredis> INFO
 name:MiniRedis
 version:1.0.0
 keys:7
+expiring_keys:0
+expired_keys:0
+evicted_keys:0
 data_bytes:68
-estimated_memory_bytes:720
-commands:18
+estimated_memory_bytes:1056
+max_memory_bytes:0
+eviction_policy:lru
+commands:21
 ```
+
+With `MINIREDIS_MAX_MEMORY=400` and one key:
+
+```
+miniredis> INFO
+name:MiniRedis
+version:1.0.0
+keys:1
+expiring_keys:0
+expired_keys:0
+evicted_keys:0
+data_bytes:2
+estimated_memory_bytes:152
+max_memory_bytes:400
+memory_usage_percent:38.0
+eviction_policy:lru
+commands:21
+```
+
+The byte estimates depend on the standard library's container layout; the figures above are from GCC 16 (libstdc++) on 64-bit Windows.
 
 ## COMMANDS
 
@@ -284,7 +466,7 @@ commands:18
 Prints the syntax of every command, one per line, in the same order as HELP:
 
 ```
-SET key value
+SET key value [EX seconds]
 GET key
 DELETE key
 EXISTS key
@@ -292,6 +474,9 @@ MSET key value [key value ...]
 MGET key [key ...]
 INCR key
 DECR key
+EXPIRE key seconds
+TTL key
+PERSIST key
 SIZE
 DBSIZE
 CLEAR
@@ -312,7 +497,7 @@ Prints the list of commands with a short description. HELP and COMMANDS are both
 
 ```
 Available commands (command names are case-insensitive):
-  SET key value                    Store value under key, replacing any existing value.
+  SET key value [EX seconds]       Store value under key, replacing any value and TTL. EX sets a TTL.
   GET key                          Return the value stored under key, or (nil) if missing.
   DELETE key                       Remove key. Returns 1 if it was removed, 0 if missing.
   EXISTS key                       Returns 1 if key exists, 0 otherwise.
@@ -320,6 +505,9 @@ Available commands (command names are case-insensitive):
   MGET key [key ...]               Return one numbered line per key: its value, or (nil) if missing.
   INCR key                         Add 1 to the integer stored under key (missing counts as 0).
   DECR key                         Subtract 1 from the integer stored under key (missing counts as 0).
+  EXPIRE key seconds               Make key expire after seconds. Returns 1, or 0 if key is missing.
+  TTL key                          Seconds left before key expires (rounded up); -1 no TTL, -2 missing.
+  PERSIST key                      Remove the TTL of key. Returns 1 if one was removed, 0 otherwise.
   SIZE                             Return the number of stored keys.
   DBSIZE                           Same as SIZE.
   CLEAR                            Remove all keys.
@@ -342,6 +530,7 @@ Ends the current session and prints `Session closed.`.
 
 - **In the CLI**, the session is the whole program, so `QUIT` stops MiniRedis exactly like `EXIT` (exit code 0, further input not read, data discarded).
 - **Through the HTTP API**, `QUIT` is answered with `"status":"exit"` and the shared server keeps running, as for `EXIT` (see [api.md](api.md)).
+- **Over TCP**, `QUIT` is answered with `BYE 15\r\nSession closed.\r\n` and the server closes that client's connection only. The server, other clients and the data are unaffected (see [networking.md](networking.md#6-sessions-limits-and-errors)).
 
 ```
 miniredis> QUIT
@@ -353,6 +542,8 @@ Session closed.
 **Syntax:** `EXIT`
 
 Prints `Exiting MiniRedis.` and ends the program with exit code 0. Any further input is not read. All stored data is discarded, because there is no persistence.
+
+Through the HTTP API and over TCP, `EXIT` behaves like `QUIT`: it ends only the caller's session (over TCP: `BYE`, then that connection closes), and the shared server keeps running with its data.
 
 - **Errors:** any argument gives `Error: Wrong number of arguments for EXIT: expected 0, got 1. Usage: EXIT`, and the session continues.
 
@@ -371,7 +562,7 @@ Exiting MiniRedis.
 | Wrong number of arguments | `Error: Wrong number of arguments for NAME: expected N, got M. Usage: <syntax>`. For MGET, N is `at least 1`; for MSET, `an even number, at least 2`. |
 | A value that INCR or DECR cannot use | `Error: Value is not an integer or is out of range.` or `Error: Increment or decrement would overflow.` |
 
-`NAME` is always the upper-case command name, even if it was typed in lower case. Blank lines are skipped silently, so the parser's "empty command" error never reaches the user through the CLI.
+`NAME` is always the upper-case command name, even if it was typed in lower case. Blank lines are skipped silently, so the parser's "empty command" error never reaches the user through the CLI. Over TCP a blank line is answered with `Empty command. Type HELP for a list of commands.`, and a line longer than the server's limit (1 MiB by default) with `Request line too long (limit N bytes); closing the connection`.
 
 ## Complete interactive session
 
@@ -405,7 +596,7 @@ miniredis> DELETE user:1
 miniredis> GET user:1
 (nil)
 miniredis> SET onlykey
-Error: SET requires a value after the key. Usage: SET key value
+Error: SET requires a value after the key. Usage: SET key value [EX seconds]
 miniredis> FOO bar
 Error: Unknown command 'FOO'. Type HELP for a list of commands.
 miniredis> SIZE now

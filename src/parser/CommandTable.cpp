@@ -14,8 +14,8 @@ using T = CommandType;
 // CommandType, a row here and its execution in CommandProcessor; parsing,
 // validation, HELP and COMMANDS follow from this row.
 constexpr std::array kCommands{
-    CommandInfo{"SET", T::SET, R::KeyAndValue, "SET key value",
-                "Store value under key, replacing any existing value."},
+    CommandInfo{"SET", T::SET, R::KeyAndValue, "SET key value [EX seconds]",
+                "Store value under key, replacing any value and TTL. EX sets a TTL."},
     CommandInfo{"GET", T::GET, R::Key, "GET key",
                 "Return the value stored under key, or (nil) if missing."},
     CommandInfo{"DELETE", T::DELETE, R::Key, "DELETE key",
@@ -29,6 +29,12 @@ constexpr std::array kCommands{
                 "Add 1 to the integer stored under key (missing counts as 0)."},
     CommandInfo{"DECR", T::DECR, R::Key, "DECR key",
                 "Subtract 1 from the integer stored under key (missing counts as 0)."},
+    CommandInfo{"EXPIRE", T::EXPIRE, R::KeyAndArgument, "EXPIRE key seconds",
+                "Make key expire after seconds. Returns 1, or 0 if key is missing."},
+    CommandInfo{"TTL", T::TTL, R::Key, "TTL key",
+                "Seconds left before key expires (rounded up); -1 no TTL, -2 missing."},
+    CommandInfo{"PERSIST", T::PERSIST, R::Key, "PERSIST key",
+                "Remove the TTL of key. Returns 1 if one was removed, 0 otherwise."},
     CommandInfo{"SIZE", T::SIZE, R::None, "SIZE", "Return the number of stored keys."},
     CommandInfo{"DBSIZE", T::DBSIZE, R::None, "DBSIZE", "Same as SIZE."},
     CommandInfo{"CLEAR", T::CLEAR, R::None, "CLEAR", "Remove all keys."},
@@ -91,6 +97,9 @@ std::string describeArgumentMismatch(ArgumentRule rule, std::size_t count)
     case ArgumentRule::Key:
         return count == 1 ? "" : "1";
     case ArgumentRule::KeyAndValue:
+        // SET key value, or SET key value EX seconds.
+        return (count == 2 || count == 4) ? "" : "2 (or 4 with EX)";
+    case ArgumentRule::KeyAndArgument:
         return count == 2 ? "" : "2";
     case ArgumentRule::Keys:
         return count >= 1 ? "" : "at least 1";
@@ -107,6 +116,7 @@ bool isKeyPosition(ArgumentRule rule, std::size_t position)
         return false;
     case ArgumentRule::Key:
     case ArgumentRule::KeyAndValue:
+    case ArgumentRule::KeyAndArgument:
         return position == 0;
     case ArgumentRule::Keys:
         return true;

@@ -1,0 +1,38 @@
+MiniRedis - In-Memory Key-Value Store
+Type HELP for available commands.
+miniredis> OK
+miniredis> abc123
+miniredis> 300
+miniredis> OK
+miniredis> -1
+miniredis> 1
+miniredis> 60
+miniredis> 1
+miniredis> -1
+miniredis> 0
+miniredis> 0
+miniredis> -2
+miniredis> 0
+miniredis> OK
+miniredis> meet at noon
+miniredis> 120
+miniredis> OK
+miniredis> value EX
+miniredis> OK
+miniredis> 11
+miniredis> 1000
+miniredis> OK
+miniredis> -1
+miniredis> Error: Invalid expire time: must be a whole number of seconds from 1 to 3153600000.
+miniredis> Error: Invalid expire time: must be a whole number of seconds from 1 to 3153600000.
+miniredis> Error: Invalid expire time: must be a whole number of seconds from 1 to 3153600000.
+miniredis> Error: Invalid expire time: must be a whole number of seconds from 1 to 3153600000.
+miniredis> Error: Invalid expire time: must be a whole number of seconds from 1 to 3153600000.
+miniredis> Charan
+miniredis> 0
+miniredis> Error: SET requires a value before EX. Usage: SET key value [EX seconds]
+miniredis> Error: Wrong number of arguments for EXPIRE: expected 2, got 1. Usage: EXPIRE key seconds
+miniredis> Error: Wrong number of arguments for TTL: expected 1, got 0. Usage: TTL key
+miniredis> Error: Wrong number of arguments for PERSIST: expected 1, got 2. Usage: PERSIST key
+miniredis> 5
+miniredis> Exiting MiniRedis.

@@ -28,10 +28,14 @@ enum class CommandType {
     INFO,
     COMMANDS,
     QUIT,
+    EXPIRE,
+    TTL,
+    PERSIST,
 };
 
 // A syntactically valid command. arguments holds exactly the operands the
-// command takes: SET -> {key, value}; GET/DELETE/EXISTS/INCR/DECR -> {key};
+// command takes: SET -> {key, value} or {key, value, "EX", seconds};
+// GET/DELETE/EXISTS/INCR/DECR/TTL/PERSIST -> {key}; EXPIRE -> {key, seconds};
 // MGET -> {key, key, ...}; MSET -> {key, value, key, value, ...};
 // others -> {}.
 struct Command {
@@ -56,6 +60,8 @@ using ParseResult = std::variant<Command, ParseError>;
 // Stateless and side-effect free: it does not execute commands, touch the
 // storage engine or perform I/O. Ordinary invalid input (unknown commands,
 // wrong argument counts, blank lines) yields a ParseError, never an exception.
+// parse() is const and uses no shared mutable state, so it may be called from
+// several threads at once.
 class Parser {
 public:
     [[nodiscard]] ParseResult parse(const std::string& input) const;

@@ -1022,9 +1022,10 @@ void sectionMemory()
         row("after destroying store");
     }
 
-    // Hash-table growth on a mirror map with the same node layout StorageEngine
-    // uses: a key mapped to its value plus a 64-bit version (StorageEngine::Entry
-    // is private, so it is mirrored here).
+    // Hash-table growth on a simplified mirror map (StorageEngine::Entry is
+    // private). Bucket growth depends only on the number of keys, not on the
+    // entry layout, so the mirror keeps just value + version; the real Entry also
+    // holds TTL and LRU iterators (Steps 3-4), so its nodes are larger.
     struct MirrorEntry {
         std::string value;
         std::uint64_t version = 0;

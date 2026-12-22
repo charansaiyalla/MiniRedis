@@ -4,6 +4,11 @@
 #   docker build -t miniredis-server .
 #   docker run --rm -p 8080:8080 -e MINIREDIS_ALLOWED_ORIGINS=http://localhost:5173 miniredis-server
 #
+# The server also runs the TCP line protocol on port 6380, but only on the
+# container's loopback interface, so it is not reachable from outside unless
+# you opt in (it has no authentication):
+#   docker run --rm -p 8080:8080 -p 127.0.0.1:6380:6380 -e MINIREDIS_TCP_HOST=0.0.0.0 miniredis-server
+#
 # Data lives in the container's memory only: every restart or redeploy starts
 # with an empty database.
 
@@ -30,9 +35,9 @@ RUN cmake -S . -B build -G Ninja \
         -DMINIREDIS_BUILD_BENCHMARKS=OFF \
     && cmake --build build \
     && ctest --test-dir build --output-on-failure --exclude-regex "^E2E\."
-# Unit, stress, service and HTTP API tests run during the image build, so a
-# broken build never deploys. The E2E transcript tests are run on the
-# development machine instead (they compare console transcripts and have
+# Unit, concurrency, thread pool, networking, stress, service and HTTP API
+# tests run during the image build, so a broken build never deploys. The E2E transcript tests are run on
+# the development machine instead (they compare console transcripts and have
 # only been verified on Windows).
 
 # --- Runtime stage ------------------------------------------------------------

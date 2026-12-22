@@ -1,10 +1,12 @@
-// Unit tests for the service layer used by the HTTP server: MiniRedisService
-// (command execution, key listing, statistics, locking) and ServerConfig.
+// Unit tests for the service layer shared by the HTTP and TCP servers:
+// MiniRedisService (command execution, key listing, statistics, concurrent
+// use) and ServerConfig.
 // No network is involved. Same minimal harness as the other test files.
 
 #include "server/MiniRedisService.hpp"
 #include "server/ServerConfig.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <exception>
 #include <functional>
@@ -110,7 +112,7 @@ void parseErrorsUseParserMessages()
     CHECK(isResult(service.execute("GET"), CommandStatus::ERROR,
                    "Wrong number of arguments for GET: expected 1, got 0. Usage: GET key"));
     CHECK(isResult(service.execute("SET onlykey"), CommandStatus::ERROR,
-                   "SET requires a value after the key. Usage: SET key value"));
+                   "SET requires a value after the key. Usage: SET key value [EX seconds]"));
     CHECK(isResult(service.execute(""), CommandStatus::ERROR,
                    "Empty command. Type HELP for a list of commands."));
     CHECK(isResult(service.execute("   "), CommandStatus::ERROR,
@@ -185,7 +187,7 @@ void statsReflectData()
 void concurrentCommandsAreSerialised()
 {
     // Many threads write distinct keys while others read listings and
-    // statistics. With the service lock, nothing is lost or corrupted.
+    // statistics. Nothing is lost or corrupted.
     MiniRedisService service;
     constexpr int kWriters = 8;
     constexpr int kPerWriter = 500;
@@ -213,6 +215,54 @@ void concurrentCommandsAreSerialised()
     CHECK(isSuccess(service.execute("SIZE"), std::to_string(kWriters * kPerWriter)));
     CHECK(service.listKeys(1).total == static_cast<std::size_t>(kWriters * kPerWriter));
     CHECK(isSuccess(service.execute("GET w3_499"), "499"));
+}
+
+void concurrentCommandsAreAtomic()
+{
+    // The service has no lock of its own: each command must still be one
+    // atomic step. INCR on one key loses no update; MSET writes its pair at
+    // once, so MGET never sees half of it; parse errors and other commands
+    // can run in parallel with all of that.
+    MiniRedisService service;
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 2000;
+    std::atomic<int> tornReads{0};
+    std::atomic<int> wrongReplies{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < kPerThread; ++i) {
+                if (service.execute("INCR counter").status != CommandStatus::SUCCESS) {
+                    ++wrongReplies;
+                }
+                const std::string value = std::to_string(t * kPerThread + i);
+                if (t % 2 == 0) {
+                    (void)service.execute("MSET left " + value + " right " + value);
+                } else {
+                    const auto result = service.execute("MGET left right");
+                    const std::size_t newline = result.message.find('\n');
+                    if (newline != std::string::npos) {
+                        // "1) <a>\n2) <b>": the two values must match.
+                        const std::string first = result.message.substr(3, newline - 3);
+                        const std::string second = result.message.substr(newline + 4);
+                        if (first != second) {
+                            ++tornReads;
+                        }
+                    }
+                }
+                if (!isResult(service.execute("NOPE " + value), CommandStatus::ERROR,
+                              "Unknown command 'NOPE'. Type HELP for a list of commands.")) {
+                    ++wrongReplies;
+                }
+            }
+        });
+    }
+    for (std::thread& thread : threads) {
+        thread.join();
+    }
+    CHECK(isSuccess(service.execute("GET counter"), std::to_string(kThreads * kPerThread)));
+    CHECK(tornReads.load() == 0);
+    CHECK(wrongReplies.load() == 0);
 }
 
 // --- ServerConfig -----------------------------------------------------------------
@@ -264,6 +314,48 @@ void configRejectsBadValues()
     CHECK(configFromEnvironment(environment({{"PORT", "0"}})).config.has_value());
 }
 
+
+void ttlAndMemoryLimitThroughService()
+{
+    // TTL commands go through the service like any other command.
+    MiniRedisService service;
+    CHECK(isResult(service.execute("SET session abc EX 300"), CommandStatus::SUCCESS, "OK"));
+    CHECK(isResult(service.execute("TTL session"), CommandStatus::SUCCESS, "300"));
+    CHECK(isResult(service.execute("PERSIST session"), CommandStatus::SUCCESS, "1"));
+    CHECK(isResult(service.execute("EXPIRE session 0"), CommandStatus::ERROR,
+                   "Invalid expire time: must be a whole number of seconds from 1 to 3153600000."));
+    CHECK(isResult(service.execute("EXPIRE session 10"), CommandStatus::SUCCESS, "1"));
+    const auto stats = service.stats();
+    CHECK(stats.expiringKeys == 1);
+    CHECK(stats.expiredKeys == 0);
+    CHECK(!stats.maxMemoryBytes);
+
+    // A limited service evicts and reports it.
+    MiniRedisService limited(std::size_t{1000});
+    CHECK(limited.stats().maxMemoryBytes == std::size_t{1000});
+    for (int i = 0; i < 20; ++i) {
+        CHECK(isResult(limited.execute("SET k" + std::to_string(i) + " value"), CommandStatus::SUCCESS, "OK"));
+    }
+    const auto after = limited.stats();
+    CHECK(after.evictedKeys > 0);
+    CHECK(after.keys + after.evictedKeys == 20);
+    CHECK(after.estimatedMemoryBytes <= 1000);
+    const auto refused = limited.execute("SET big " + std::string(2000, 'x'));
+    CHECK(refused.status == CommandStatus::ERROR);
+    CHECK(refused.message.starts_with("Out of memory"));
+    CHECK(limited.stats().keys == after.keys);
+}
+
+void configMemoryLimit()
+{
+    CHECK(!configFromEnvironment(environment({})).config->maxMemoryBytes);
+    CHECK(configFromEnvironment(environment({{"MINIREDIS_MAX_MEMORY", "64mb"}})).config->maxMemoryBytes ==
+          std::size_t{64} * 1024 * 1024);
+    CHECK(!configFromEnvironment(environment({{"MINIREDIS_MAX_MEMORY", "0"}})).config->maxMemoryBytes);
+    const auto bad = configFromEnvironment(environment({{"MINIREDIS_MAX_MEMORY", "lots"}}));
+    CHECK(!bad.config.has_value());
+    CHECK(bad.error.starts_with("MINIREDIS_MAX_MEMORY: invalid memory limit 'lots'"));
+}
 } // namespace
 
 int main()
@@ -278,9 +370,12 @@ int main()
         {"listKeys respects the limit", listKeysRespectsLimit},
         {"stats reflect stored data", statsReflectData},
         {"concurrent commands are serialised", concurrentCommandsAreSerialised},
+        {"concurrent commands are atomic without a service lock", concurrentCommandsAreAtomic},
         {"config defaults", configDefaults},
         {"config from environment variables", configFromVariables},
         {"config rejects invalid values", configRejectsBadValues},
+        {"TTL and memory limit through the service", ttlAndMemoryLimitThroughService},
+        {"config memory limit", configMemoryLimit},
     };
 
     std::size_t failedTests = 0;

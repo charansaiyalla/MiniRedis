@@ -76,7 +76,7 @@ executable only**. Production code is untouched.
 
 ## What is intentionally not measured
 
-- **Multithreaded throughput:** MiniRedis is single-threaded by design.
+- **Multithreaded throughput:** not part of the Phase 14 harness; the engine was single-threaded then. Since Step 5 it is thread-safe, and `miniredis_concurrency_bench` measures throughput with 1–8 threads ([step3_5.md](benchmark_results/step3_5.md)).
 - **Network latency:** there is no network layer.
 - **Single-operation latency below the timer resolution:** see the
   constraints above.

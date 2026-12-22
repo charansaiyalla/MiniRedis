@@ -7,7 +7,7 @@ flowchart LR
     Browser["Browser<br/>React + TypeScript (web/)"]
     Client["API client<br/>web/src/api/client.ts"]
     Http["HttpServer<br/>cpp-httplib + JSON"]
-    Service["MiniRedisService<br/>one mutex"]
+    Service["MiniRedisService<br/>(shared with the TCP server)"]
     Parser["Parser"]
     Processor["CommandProcessor"]
     Storage["StorageEngine"]
@@ -20,18 +20,20 @@ flowchart LR
     Processor --> Storage
 ```
 
-The native CLI (`MiniRedis`) still exists and is unchanged. It is a separate program with its own in-memory database, so data typed there does not appear in the GUI, and the reverse.
+The native CLI (`MiniRedis`) still exists and is unchanged. It is a separate program with its own in-memory database, so data typed there does not appear in the GUI, and the reverse. `MiniRedisServer` also serves its database over TCP ([networking.md](networking.md)), so data written with `MiniRedisClient` to that server does appear in the GUI.
 
 ## Sections
 
 ### Dashboard
 
-Live figures from `GET /api/stats`, refreshed every 5 seconds, after every successful `SET`, `DELETE` or `CLEAR` from the console, and on **Refresh**.
+Live figures from `GET /api/stats`, refreshed every 5 seconds, after every successful write from the console, and on **Refresh**.
 
 | Card | Source | Honesty label |
 | --- | --- | --- |
 | Total Keys | `keys`, the same number as `SIZE` | Exact |
-| Memory Used | `estimatedMemoryBytes`, a model of the hash table's heap use | **Estimated** badge |
+| Memory Used | `estimatedMemoryBytes`, a model of the engine's heap use (entries, long strings, TTL and LRU bookkeeping, buckets) | **Estimated** badge |
+| Memory Limit | `maxMemoryBytes`; "None" without a limit. With a limit, the note shows the share in use (`estimatedMemoryBytes` ÷ limit, truncated to one decimal like INFO's `memory_usage_percent`) | Exact limit; the share is of the estimate |
+| Keys with TTL | `expiringKeys`; the note shows `expiredKeys` and `evictedKeys` since the server started | Exact |
 | Stored Data | `dataBytes`, the summed length of keys and values | Exact |
 | Server Process | `processMemoryBytes`, working set or RSS from the OS | **OS reported** badge; "Unavailable" if the OS gives none |
 
@@ -47,7 +49,7 @@ A terminal-style console with a `miniredis>` prompt and the native CLI's banner.
 - **Up/Down** recall earlier commands of this page session.
 - **Clear history** empties the console. It does not touch the stored data. To delete data, run `CLEAR`.
 - `EXIT` and `QUIT` print their message (`Exiting MiniRedis.` or `Session closed.`) and a note that the shared server keeps running. The console stays usable.
-- After a successful write (`SET`, `MSET`, `INCR`, `DECR`, `DELETE`, `CLEAR`, `FLUSHDB`) the dashboard and key browser reload from the server.
+- After a successful write (`SET`, `MSET`, `INCR`, `DECR`, `DELETE`, `CLEAR`, `FLUSHDB`, `EXPIRE`, `PERSIST`) the dashboard and key browser reload from the server. Keys that expire on their own disappear on the next poll or refresh.
 - If the server cannot be reached, the console prints `Error: Could not reach the MiniRedis server at …`. It never invents a result.
 - The example chips (`SET username Charan`, …) only fill in the input. You still press Enter.
 
@@ -158,6 +160,7 @@ The GUI was checked end to end in a browser against the real `MiniRedisServer`, 
 5. After a server restart the GUI showed Disconnected, then reconnected by itself to an empty database.
 6. Invalid commands (`FOO bar`, `GET`, `SET onlykey`) showed the engine's exact error messages. With the server down, the console showed a connection error.
 7. A `SET` from a second tab appeared on the first tab's dashboard on the next poll.
+8. **Steps 3–5** (server started with `MINIREDIS_MAX_MEMORY=4kb`): the dashboard showed the 4.00 KiB limit, "98.6% of the limit in use" and "1 expired, 3 evicted", the same figures as `INFO` (`memory_usage_percent:98.6`, `expired_keys:1`, `evicted_keys:3`). In the console, `SET temp hello EX 3` then `TTL temp` printed `3`, and `GET temp` printed `(nil)` after it expired.
 
 Also checked:
 

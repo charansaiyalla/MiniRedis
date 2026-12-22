@@ -1,10 +1,10 @@
 # Project structure
 
-This tree shows every file tracked in the repository, except the 24 end-to-end scenario files (summarised), the web GUI's source files (summarised here, listed in [web_gui.md](web_gui.md#code-layout-web)) and the `.gitkeep` placeholders. Build directories are generated locally and ignored by Git.
+This tree shows every file tracked in the repository, except the 28 end-to-end scenario files (summarised), the web GUI's source files (summarised here, listed in [web_gui.md](web_gui.md#code-layout-web)) and the `.gitkeep` placeholders. Build directories are generated locally and ignored by Git.
 
 ```
 MiniRedis/
-├── CMakeLists.txt                  Build definition: library, app, service, server, tests, E2E scenarios
+├── CMakeLists.txt                  Build definition: libraries, apps, service, networking, server, tests, E2E scenarios
 ├── README.md                       Project entry point
 ├── Dockerfile                      Container image for MiniRedisServer (Render)
 ├── .dockerignore                   Keeps the Docker build context to the C++ sources
@@ -14,11 +14,21 @@ MiniRedis/
 ├── include/                        Public headers, one directory per module
 │   ├── cli/CLI.hpp
 │   ├── parser/Parser.hpp            CommandType, Command, ParseError, Parser
-│   ├── parser/CommandTable.hpp      The 18 commands: name, argument rule, usage, summary
+│   ├── parser/CommandTable.hpp      The 21 commands: name, argument rule, usage, summary
 │   ├── processor/CommandProcessor.hpp
-│   ├── storage/StorageEngine.hpp
+│   ├── storage/StorageEngine.hpp    Thread-safe engine: data, versions, TTL, memory limit, LRU
+│   ├── storage/ExpiryWorker.hpp     Background thread that removes expired keys
+│   ├── storage/MemoryLimit.hpp      Parses MINIREDIS_MAX_MEMORY
+│   ├── concurrency/ThreadPool.hpp   Fixed workers, bounded queue, futures, draining shutdown
+│   ├── net/
+│   │   ├── Socket.hpp              RAII sockets (Winsock 2 / BSD), poll, loopback pair
+│   │   ├── LineProtocol.hpp        Request framing and OK/ERR/BYE response frames
+│   │   ├── ConnectionLimiter.hpp   RAII connection slots
+│   │   ├── TcpServerConfig.hpp     TCP settings and MINIREDIS_TCP_* variables
+│   │   ├── TcpServer.hpp           I/O thread + thread pool TCP server
+│   │   └── TcpClient.hpp           Blocking client (MiniRedisClient, tests, benchmark)
 │   └── server/
-│       ├── MiniRedisService.hpp    Thread-safe front end to one engine (no HTTP)
+│       ├── MiniRedisService.hpp    Front end to one engine for concurrent requests (no network code)
 │       ├── ServerConfig.hpp        Server settings from environment variables
 │       └── HttpServer.hpp          JSON HTTP API (implementation hides cpp-httplib)
 ├── src/                            Implementation, mirroring include/
@@ -27,28 +37,42 @@ MiniRedis/
 │   ├── parser/CommandTable.cpp
 │   ├── processor/CommandProcessor.cpp
 │   ├── storage/StorageEngine.cpp
+│   ├── storage/ExpiryWorker.cpp
+│   ├── storage/MemoryLimit.cpp
+│   ├── concurrency/ThreadPool.cpp
+│   ├── net/                        Socket, LineProtocol, ConnectionLimiter, TcpServerConfig, TcpServer, TcpClient (.cpp)
 │   ├── server/
 │   │   ├── MiniRedisService.cpp
 │   │   ├── ProcessMemory.cpp       OS process memory (Windows / Linux)
 │   │   ├── ServerConfig.cpp
 │   │   └── HttpServer.cpp          Routes, JSON, CORS, error responses
 │   ├── main.cpp                    Composition root of the MiniRedis executable
-│   └── server_main.cpp             Composition root of the MiniRedisServer executable
+│   ├── server_main.cpp             Composition root of MiniRedisServer (HTTP + TCP, one database)
+│   ├── tcp_server_main.cpp         Composition root of MiniRedisTcpServer (TCP only)
+│   └── client_main.cpp             MiniRedisClient, the interactive TCP client
 ├── tests/
 │   ├── cli/CLITest.cpp             CLI unit tests (in-memory streams)
 │   ├── parser/ParserTest.cpp       Parser unit tests
 │   ├── processor/CommandProcessorTest.cpp
 │   ├── storage/StorageEngineTest.cpp
+│   ├── concurrency/ConcurrencyTest.cpp   Many threads sharing one engine; the expiry worker
+│   ├── concurrency/ThreadPoolTest.cpp    The thread pool
+│   ├── net/
+│   │   ├── LineProtocolTest.cpp    Framing, encoding/decoding, limiter, TCP configuration (no sockets)
+│   │   └── TcpServerTest.cpp       Real TCP server and clients on loopback ports
 │   ├── server/
 │   │   ├── ServiceTest.cpp         Service layer and configuration (no network)
 │   │   └── HttpApiTest.cpp         Real HTTP server on a loopback port (server option only)
 │   ├── stress/StressTest.cpp       Large and long workloads
 │   └── e2e/
 │       ├── RunScenario.cmake       Runs the real executable and compares output
-│       └── scenarios/              10 scenarios: <name>.in + <name>.expected
+│       └── scenarios/              14 scenarios: <name>.in + <name>.expected
 ├── benchmarks/
-│   ├── CMakeLists.txt              miniredis_bench target
-│   └── Benchmark.cpp               Benchmark harness (not part of CTest)
+│   ├── CMakeLists.txt              The four benchmark targets
+│   ├── Benchmark.cpp               Benchmark harness (not part of CTest)
+│   ├── ConcurrencyBenchmark.cpp    Lock cost and multithreaded throughput (not part of CTest)
+│   ├── ThreadPoolBenchmark.cpp     Thread pool overhead, scaling, queue pressure
+│   └── TcpBenchmark.cpp            TCP connection time, latency percentiles, throughput, saturation
 ├── web/                            Web GUI: React + TypeScript + Vite (see docs/web_gui.md)
 │   ├── package.json, package-lock.json, tsconfig.json, vite.config.ts, index.html
 │   ├── .env.example                VITE_API_BASE_URL
@@ -56,7 +80,7 @@ MiniRedis/
 │   ├── public/favicon.svg
 │   └── src/                        api/, hooks/, lib/, components/, App.tsx, main.tsx, styles.css
 └── docs/                           Documentation (see below)
-    └── benchmark_results/          Baseline and comparison reports
+    └── benchmark_results/          Baseline, comparison, Step 2, Steps 3–5, thread pool and TCP reports
 ```
 
 ## Directories
@@ -64,8 +88,8 @@ MiniRedis/
 | Path | Purpose |
 |---|---|
 | `include/` | Public interface of each module. Code includes headers relative to this directory, e.g. `#include "parser/Parser.hpp"`; the `miniredis_core` target exports it as a public include directory. |
-| `src/` | One `.cpp` per module, compiled into the static library `miniredis_core`, plus `main.cpp` for the `MiniRedis` executable. Module-internal helpers live in unnamed namespaces here, not in the headers. |
-| `include/<module>/`, `src/<module>/` | `cli` (interactive loop), `parser` (text → `Command`), `processor` (executes commands), `storage` (the key-value store), `server` (service layer and HTTP API for the web GUI). Each module uses the namespace `miniredis::<module>`. |
+| `src/` | One `.cpp` per module, compiled into the static libraries `miniredis_core` (modules, expiry worker, thread pool), `miniredis_service` and `miniredis_net` (networking), plus one `*main.cpp` per executable. Module-internal helpers live in unnamed namespaces here, not in the headers. |
+| `include/<module>/`, `src/<module>/` | `cli` (interactive loop), `parser` (text → `Command`), `processor` (executes commands), `storage` (the key-value store), `concurrency` (thread pool), `net` (sockets, line protocol, TCP server and client), `server` (service layer and HTTP API for the web GUI). Each module uses the namespace `miniredis::<module>`. |
 | `cmake/` | CMake helpers. Currently only the pinned download of the HTTP server's header-only libraries, used when `MINIREDIS_BUILD_SERVER` is `ON`. |
 | `web/` | The web GUI, a separate Node.js project. It talks to `MiniRedisServer` only through the HTTP API. |
 | `tests/<module>/` | One standalone unit-test executable per module, registered with CTest. |
@@ -73,7 +97,7 @@ MiniRedis/
 | `tests/e2e/` | End-to-end tests of the built executable: a CMake script runner and the scenario files. |
 | `benchmarks/` | The performance harness, built only when `MINIREDIS_BUILD_BENCHMARKS` is `ON` (the default) and never run by CTest. |
 | `docs/` | All detailed documentation. |
-| `docs/benchmark_results/` | Recorded benchmark output and before/after comparisons from Phase 14. |
+| `docs/benchmark_results/` | Recorded benchmark output and before/after comparisons from Phase 14, the Step 2 memory re-measurement and the Steps 3–5 lock, TTL and LRU measurements. |
 
 Several directories also contain an empty `.gitkeep` file: the four module directories under `include/` and `src/`, the four unit-test directories under `tests/`, and `docs/`. These are left over from the initial project skeleton, when the directories were still empty.
 
@@ -81,7 +105,7 @@ Several directories also contain an empty `.gitkeep` file: the four module direc
 
 | File | Purpose |
 |---|---|
-| `CMakeLists.txt` | Sets C++20; defines `miniredis_warnings` (shared warning flags), `miniredis_core`, `MiniRedis`, `miniredis_service`, the test executables and the twelve E2E tests; with `MINIREDIS_BUILD_SERVER=ON` also `miniredis_http`, `MiniRedisServer` and `http_api_tests`; adds `benchmarks/` when the benchmark option is enabled. |
+| `CMakeLists.txt` | Sets C++20; defines `miniredis_warnings` (shared warning flags), `miniredis_core`, `MiniRedis`, `miniredis_service`, `miniredis_net` (linked with `ws2_32` on Windows), `MiniRedisTcpServer`, `MiniRedisClient`, the test executables and the fourteen E2E tests; with `MINIREDIS_BUILD_SERVER=ON` also `miniredis_http`, `MiniRedisServer` and `http_api_tests`; adds `benchmarks/` when the benchmark option is enabled. |
 | `Dockerfile`, `.dockerignore` | Two-stage Ubuntu image that builds and tests `MiniRedisServer` and runs it as an unprivileged user ([deployment.md](deployment.md)). |
 | `README.md` | Overview and quick start, with links into `docs/`. |
 | `.gitignore` | Ignores `build/`, `build-*/`, `cmake-build-*/`, `out/`, CMake/CTest output, editor folders, and compiled files (`*.exe`, `*.o`, `*.a`, `*.dll`, …). |
@@ -92,6 +116,7 @@ Several directories also contain an empty `.gitkeep` file: the four module direc
 |---|---|
 | [project_overview.md](project_overview.md) | What MiniRedis is, scope, relation to Redis |
 | [architecture.md](architecture.md) | Layers, command flow, diagrams, design principles |
+| [networking.md](networking.md) | Thread pool, TCP line protocol, server design, client, configuration |
 | [modules.md](modules.md) | Per-module API and behaviour reference |
 | [commands.md](commands.md) | Command syntax and exact output |
 | [web_gui.md](web_gui.md) | The web GUI: sections, state, code layout, local use |
@@ -105,7 +130,7 @@ Several directories also contain an empty `.gitkeep` file: the four module direc
 | [project_structure.md](project_structure.md) | This file |
 | [documentation_plan.md](documentation_plan.md) | Phase 15 documentation audit and plan |
 | [performance_metrics.md](performance_metrics.md), [benchmark_plan.md](benchmark_plan.md), [performance_analysis.md](performance_analysis.md), [bottleneck_analysis.md](bottleneck_analysis.md) | Detailed Phase 14 performance documents |
-| [benchmark_results/baseline.md](benchmark_results/baseline.md), [benchmark_results/comparison.md](benchmark_results/comparison.md) | Recorded benchmark results |
+| [benchmark_results/baseline.md](benchmark_results/baseline.md), [benchmark_results/comparison.md](benchmark_results/comparison.md), [benchmark_results/step2_memory.md](benchmark_results/step2_memory.md), [benchmark_results/step3_5.md](benchmark_results/step3_5.md), [benchmark_results/thread_pool_and_tcp.md](benchmark_results/thread_pool_and_tcp.md) | Recorded benchmark results |
 
 ## Generated directories (not in Git)
 

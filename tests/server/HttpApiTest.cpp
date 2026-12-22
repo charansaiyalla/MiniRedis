@@ -191,7 +191,7 @@ void invalidCommands()
     reset();
     CHECK(failedWith(command("FOO bar"), "Unknown command 'FOO'. Type HELP for a list of commands."));
     CHECK(failedWith(command("GET"), "Wrong number of arguments for GET: expected 1, got 0. Usage: GET key"));
-    CHECK(failedWith(command("SET"), "SET requires a key and a value. Usage: SET key value"));
+    CHECK(failedWith(command("SET"), "SET requires a key and a value. Usage: SET key value [EX seconds]"));
     CHECK(failedWith(command("SIZE now"), "Wrong number of arguments for SIZE: expected 0, got 1. Usage: SIZE"));
     CHECK(failedWith(command(""), "Empty command. Type HELP for a list of commands."));
     CHECK(succeeded(command("SIZE"), "0"));
@@ -228,7 +228,7 @@ void emptyKeysAndValues()
     reset();
     // A key can never be empty: the parser treats it as a missing argument.
     CHECK(failedWith(command("GET "), "Wrong number of arguments for GET: expected 1, got 0. Usage: GET key"));
-    CHECK(failedWith(command("SET "), "SET requires a key and a value. Usage: SET key value"));
+    CHECK(failedWith(command("SET "), "SET requires a key and a value. Usage: SET key value [EX seconds]"));
     // An empty value is stored and listed as "".
     CHECK(succeeded(command("SET empty "), "OK"));
     CHECK(succeeded(command("GET empty"), ""));
@@ -291,6 +291,36 @@ void statistics()
 #endif
     (void)command("DELETE ab");
     CHECK(get("/api/stats").body["keys"] == 0);
+}
+
+void ttlCommandsAndCountersOverHttp()
+{
+    reset();
+    CHECK(succeeded(command("SET session abc EX 300"), "OK"));
+    CHECK(succeeded(command("TTL session"), "300"));
+    CHECK(succeeded(command("SET plain v"), "OK"));
+    CHECK(succeeded(command("TTL plain"), "-1"));
+    CHECK(succeeded(command("TTL missing"), "-2"));
+    CHECK(succeeded(command("EXPIRE plain 60"), "1"));
+    CHECK(succeeded(command("PERSIST plain"), "1"));
+    CHECK(failedWith(command("EXPIRE plain abc"),
+                     "Invalid expire time: must be a whole number of seconds from 1 to 3153600000."));
+    CHECK(failedWith(command("SET k EX 10"), "SET requires a value before EX. Usage: SET key value [EX seconds]"));
+
+    const Reply stats = get("/api/stats");
+    CHECK(stats.status == 200);
+    CHECK(stats.body["keys"] == 2);
+    CHECK(stats.body["expiringKeys"] == 1);
+    CHECK(stats.body["expiredKeys"].is_number_unsigned());
+    CHECK(stats.body["evictedKeys"] == 0);
+    CHECK(stats.body["maxMemoryBytes"].is_null()); // this server has no limit
+
+    const Reply info = command("INFO");
+    CHECK(info.body.value("status", "") == "success");
+    const std::string text = info.body.value("output", "");
+    CHECK(text.find("\nexpiring_keys:1\n") != std::string::npos);
+    CHECK(text.find("\nmax_memory_bytes:0\n") != std::string::npos);
+    CHECK(text.find("\neviction_policy:lru\n") != std::string::npos);
 }
 
 void sharedStateAcrossClients()
@@ -394,6 +424,7 @@ int main()
         {"long and Unicode values", longAndUnicodeValues},
         {"key enumeration", keyEnumeration},
         {"statistics endpoint", statistics},
+        {"TTL commands and counters over HTTP", ttlCommandsAndCountersOverHttp},
         {"shared state across clients", sharedStateAcrossClients},
         {"concurrent requests", concurrentRequests},
         {"CORS headers and preflight", corsHeaders},
