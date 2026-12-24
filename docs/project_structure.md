@@ -146,6 +146,7 @@ MiniRedis/
 | `tests/e2e/` | End-to-end tests of the built executable: a CMake script runner and the scenario files. |
 | `benchmarks/` | The performance harness, built only when `MINIREDIS_BUILD_BENCHMARKS` is `ON` (the default) and never run by CTest. |
 | `docs/` | All detailed documentation. |
+| `docs/assets/screenshots/` | Screenshots of the web GUI used in `README.md`, captured from a running cluster. |
 | `docs/benchmark_results/` | Recorded benchmark output and before/after comparisons from Phase 14, the Step 2 memory re-measurement and the Steps 3–5 lock, TTL and LRU measurements. |
 
 Several directories also contain an empty `.gitkeep` file: the four module directories under `include/` and `src/`, the four unit-test directories under `tests/`, and `docs/`. These are left over from the initial project skeleton, when the directories were still empty.

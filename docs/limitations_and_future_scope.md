@@ -61,7 +61,7 @@ These limitations apply to the code as it is now.
   - behind a proxy, the rate limit and the address throttle see only the proxy's address;
   - the local CLI never authenticates. CORS limits which *websites* may call the API from a browser; it is not access control.
 - **Some limits are fixed.** Configuration covers ports, workers, limits, persistence, logging and security ([configuration.md](configuration.md)). The background expiry interval (100 ms), the TCP task queue capacity, the batch size (64 lines) and the per-connection output bound (1 MiB) are still fixed in code.
-- **Key listing is capped.** `GET /api/keys` and the Key Browser return at most 1000 entries, the first in key order. There is no paging or search.
+- **Key listing is paged.** `GET /api/keys` returns at most 1000 entries per request, in key order; the Key Browser shows up to 250 per page. The filter matches key names only, not values.
 - **Memory figure is an estimate.** The GUI's "Memory Used" and the `estimated_memory_bytes` line of `INFO` are a model of the engine's heap use, labelled as an estimate. Only the process memory figure is measured, and it covers the whole server process.
 - **No access log.** The servers log lifecycle events and errors, to standard error and optionally to a size-rotated file ([configuration.md](configuration.md#6-logging)). There is no per-command access log.
 

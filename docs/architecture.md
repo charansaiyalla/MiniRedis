@@ -278,7 +278,7 @@ Design choices and their trade-offs:
 | No service mutex; only the engine's lock | Parser and processor are stateless and every command is one engine call, so a second lock added nothing but contention | Commands still take turns inside the engine |
 | `EXIT` and `QUIT` do not stop the server | The server is shared, so one client must not end everyone's session | Differs from the CLI, which stops on either |
 | Server option OFF by default | The CLI, tests and benchmarks stay offline, with no third-party code | Building the server needs `-DMINIREDIS_BUILD_SERVER=ON` and a download |
-| Key listing capped at 1000 | Bounded response size | No paging yet |
+| Key listing capped at 1000 per request | Bounded response size | Listing more keys takes several paged requests (`after`, `match`, `limit`) |
 
 ## G. TCP server and thread pool
 
