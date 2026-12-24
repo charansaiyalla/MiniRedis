@@ -28,7 +28,10 @@ With authentication on (`MINIREDIS_AUTH=on`, [security.md](security.md)) the GUI
 
 - The password is sent once to `POST /api/login` and is never stored. The server answers with an `HttpOnly; SameSite=Strict` cookie that page scripts cannot read.
 - Every request is sent with `credentials: 'include'`. The CSRF token from the login answer is kept in memory only, not in `localStorage` or `sessionStorage`, and is sent as `X-CSRF-Token` on `POST`, `PUT` and `DELETE`. After a reload, `GET /api/session` returns it again.
-- When any request answers `401` (the session expired, was ended by a logout elsewhere, or the user was deleted), the GUI returns to the login form with "Your session ended".
+- When any request answers `401` (the session expired, was ended by a logout elsewhere, by a password change, or the user was deleted), the GUI returns to the login form with "Your session ended".
+- When a write is refused only because the CSRF token no longer matches (the user logged in again in another tab), the GUI fetches the current session once, updates every page, and retries the request once. Other `403` answers are shown as they are.
+- Every request has a time limit (covering the response body, not just the headers): 10 s, or 120 s for `CLUSTER PROMOTE`, `MIGRATE`, `REBALANCE` and `SETUP`, which may wait for a lease or move data. A request that runs out is reported as "The MiniRedis server did not answer within … s." The server may still have executed it: check the Cluster page before repeating a command.
+- While the server is unreachable, the GUI checks again every 3 s and recovers by itself.
 - The header shows the user name, a role badge and **Log out**. Logging in as someone else clears the console output and history.
 - With authentication off, there is no login and everything is allowed. The Settings page says so.
 
@@ -43,20 +46,22 @@ The server enforces the roles. The GUI only hides controls that would be refused
 | Console writes, Key Browser **Delete** | refused; a notice and hints say so, and write examples are hidden | yes | yes |
 | `CLEAR` / `FLUSHDB` | refused | refused | yes |
 | Server Info configuration table | hidden | hidden | yes |
+| Cluster page (view) | yes | yes | yes |
+| Cluster administration (SETUP, MIGRATE, REBALANCE, PROMOTE, UNFENCE, FORGET) | hidden | hidden | yes |
 | Change own password (Settings) | yes | yes | yes |
 | User management (Settings) | no | no | yes |
 
 ## Pages
 
-The sidebar has six pages. The selected page is kept in the URL hash (`#dashboard`, `#console`, `#keys`, `#monitoring`, `#info`, `#settings`).
+The sidebar has seven pages. The selected page is kept in the URL hash (`#dashboard`, `#console`, `#keys`, `#monitoring`, `#cluster`, `#info`, `#settings`).
 
 ### Live updates
 
-The Dashboard, Key Browser, Monitoring and Server Info pages refresh themselves:
+The Dashboard, Key Browser, Monitoring, Cluster and Server Info pages refresh themselves:
 
 - **One request at a time.** A page asks again only after the previous answer has arrived, at the chosen interval: 2, 5 (default), 10 or 30 s, set in Settings. A slow server therefore never receives a growing queue of requests, and an old answer can never overwrite a newer one.
 - **Pause.** **Pause updates** in the header, or the Settings checkbox, stops polling on every page. Pages keep their last figures, and **Refresh** still updates a single page. Polling also stops while the browser tab is hidden, and resumes with an immediate request.
-- **Freshness indicator.** Each page shows **Live · updated hh:mm:ss**, **Paused**, or **Stale** in red. Stale means the last request failed or no answer came for more than twice the interval. Stale figures are dimmed, not removed.
+- **Freshness indicator.** Each page shows **Live · updated hh:mm:ss**, **Paused**, or **Stale** in red. Stale means the last request failed or no answer came for more than twice the interval. Stale figures are dimmed, not removed, and an error notice says whether the figures shown are from an earlier answer.
 - The interval is the only thing stored in the browser (`localStorage`, key `miniredis.pollIntervalMs`).
 
 ### Dashboard
@@ -111,6 +116,20 @@ Polls `GET /api/metrics` ([metrics.md](metrics.md)) and works out what happened 
 
 The history is kept in the page and is lost on reload. For long-term history, scrape `/metrics` with Prometheus.
 
+### Cluster
+
+`GET /api/cluster` ([api.md](api.md#get-apicluster)) at the polling interval. Everything shown is the connected node's own view: node states are its suspicions, not facts, and the page says so.
+
+- **Overview**: cluster state (`ok`, `degraded`, `fail`), healthy nodes out of the known ones, this node's role and epoch (with a **Fenced** badge), and how many hash slots are assigned in which map version. Problems are listed in a red notice.
+- **Nodes**: id, state, role (a replica shows its primary and whether it is in sync), cluster bus and RESP addresses, epoch, replication offset, and when it was last heard from, with failed heartbeats. The row's tooltip has the full id and the last error.
+- **Replication**: on a primary, its history id and offset, backlog, the acknowledgement policy, its write lease when voters are configured (held, with how many voters confirmed it, or lost and why writes are refused), and one row per replica (acknowledged offset, lag in records, last request). On a replica, its primary, link state, position and lag, full-sync progress, and how many full and partial synchronisations it has done.
+- **Hash slots**: map version and hash, and per owner its slot ranges, slot count and share (a thin bar in the accent colour plus the percentage; the owner is named in the same row, so colour never carries identity).
+- **Slot migrations**: running and recent migrations, newest first, with phase (green when done, red when failed), keys and bytes copied, and the error if any.
+- **Routing and traffic**: forwarded commands and failures, routing refusals (CROSSSLOT, stale map, other), heartbeats, and bus authentication and protocol errors.
+- **Administration** (admins only): buttons and forms for `CLUSTER SETUP`, `REBALANCE`, `UNFENCE`, `PROMOTE [FORCE] [ACCEPT-DATA-LOSS]` (two checkboxes, and a third, `UNCOORDINATED`, shown only when the cluster has no voters), **Reclaim write lease** (`CLUSTER PROMOTE` on a primary whose lease ended), `MIGRATE` (slot ranges and a target chosen from the healthy primaries) and `FORGET`. Each asks for confirmation, explaining the consequence, then sends the real command through `POST /api/command` and shows the server's answer verbatim. Nothing is simulated: a refused command shows its error. The promotion confirmation lists the exact command and, for each override chosen, its risk: `ACCEPT-DATA-LOSS` (writes the replica never received are lost), `FORCE` (promotes while the primary may still be alive; voters make it wait for the old lease), `UNCOORDINATED` (nothing stops two primaries: stop the old one first). The override checkboxes are cleared after every attempt and when the node's role changes, so a risky option is never carried over by accident. **Reclaim write lease** checks the node's current state first. While the page's data is stale, every administrative button is disabled, so nothing is decided on old figures. Targets of `MIGRATE` and `FORGET` are cleared when that node leaves the list.
+
+Without clustering the page says so and explains how to turn it on. Loading, error and disconnected states are the same as on the other pages.
+
 ### Server Info
 
 `GET /api/info`, refreshed every 15 s: version, uptime, platform, compiler and build type, the HTTP address and rate limit, the TCP listeners, which features are on, and the health of every component. Administrators also see the effective configuration: every setting, its value (secrets shown as `***`), where it came from, and whether it reloads without a restart.
@@ -148,6 +167,8 @@ web/src/
 ├── api/
 │   ├── client.ts              # the ONLY module that calls the API: cookies, CSRF, response validation
 │   ├── client.test.ts
+│   ├── cluster.ts             # GET /api/cluster types and validation
+│   ├── cluster.test.ts
 │   └── config.ts              # VITE_API_BASE_URL
 ├── hooks/
 │   ├── useConnection.ts       # health polling
@@ -166,7 +187,7 @@ web/src/
     ├── Header, Sidebar, ConnectionStatus, Notice, Freshness, StatCard, LineChart
     ├── LoginPage
     ├── Dashboard, CLIConsole + TerminalOutput, KeyBrowser + KeyValueRow
-    └── Monitoring, ServerInfo, Settings
+    └── Monitoring, Cluster, ServerInfo, Settings
 ```
 
 TypeScript runs in its strictest practical mode (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, no unused locals or parameters). No dependencies were added: charts are plain SVG.
@@ -214,6 +235,7 @@ Checked in a browser against the real `MiniRedisServer` (Debug, MinGW GCC 16.2, 
 5. Server Info listed the version, build, listeners, the seven healthy components and the configuration, with the admin password shown as `***`.
 6. Settings: the read-only user `viewer` was added. Logged in as `viewer`: the Key Browser had no Delete buttons, Server Info said only administrators see the configuration, the console showed the read-only notice, and `SET x 1` printed `Error: Your role (readonly) does not allow this.`
 7. In the narrow pane the sidebar became a top tab bar and the header wrapped.
+8. Cluster (final round, production build of the GUI against a live three-node cluster with voters, run once per node's HTTP port): Dashboard, Cluster, Console, Key Browser and Server Info worked with no browser console errors. `CLUSTER SETUP` from the Cluster page assigned the slots. The promotion dialog listed the `FORCE` and `ACCEPT-DATA-LOSS` warnings and the exact command it would send; **Cancel** cleared its checkboxes; `UNCOORDINATED` was not offered, since the cluster has voters. A real `CLUSTER PROMOTE FORCE` from a replica's page was elected by 3 of 3 voters after about 4.4 s with 0 records lost; the old primary stepped down, and writes sent to it and to a replica were forwarded; every node then held the same 48 keys. Server Info showed Windows paths as written (it showed `\x5c` for each backslash before this round's fix).
 
 Earlier checks that still apply:
 
@@ -221,4 +243,4 @@ Earlier checks that still apply:
 - engine error messages are shown exactly;
 - 13 commands typed in quick succession all ran, in order.
 
-Automated: `npm run typecheck` (strict), `npm test` (49 tests), `npm run build`.
+Automated: `npm run typecheck` (strict), `npm test` (58 tests), `npm run build`.

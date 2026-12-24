@@ -841,6 +841,41 @@ void writesOverTheLimitAreRefused()
     CHECK(storage.stats().evictedKeys == 0);
 }
 
+// A write refused at its commit point (StorageEngine::setWriteGuard, used by
+// a cluster primary for its write lease) is an error reply, and changes
+// nothing; reads still work.
+void writesRefusedByTheWriteGuard()
+{
+    StorageEngine storage;
+    CommandProcessor processor(storage);
+    CHECK(isSuccess(run(processor, CommandType::SET, {"keep", "1"}), "OK"));
+    CHECK(isSuccess(run(processor, CommandType::EXPIRE, {"keep", "100"}), "1"));
+    storage.setWriteGuard([]() -> std::optional<std::string> { return std::string("CLUSTERDOWN no write lease"); });
+    const auto before = storage.snapshot();
+    for (const auto& [type, args] : std::vector<std::pair<CommandType, std::vector<std::string>>>{
+             {CommandType::SET, {"keep", "2"}},
+             {CommandType::SET, {"new", "2", "EX", "10"}},
+             {CommandType::DELETE, {"keep"}},
+             {CommandType::MSET, {"a", "1", "b", "2"}},
+             {CommandType::INCR, {"keep"}},
+             {CommandType::DECR, {"keep"}},
+             {CommandType::EXPIRE, {"keep", "5"}},
+             {CommandType::PERSIST, {"keep"}},
+             {CommandType::CLEAR, {}},
+             {CommandType::FLUSHDB, {}},
+         }) {
+        CHECK(isError(processor.execute({type, args}), {"CLUSTERDOWN no write lease"}));
+    }
+    const auto after = storage.snapshot();
+    CHECK(after.lastVersion == before.lastVersion);
+    CHECK(after.entries.size() == 1);
+    CHECK(storage.get("keep") == "1");
+    CHECK(storage.ttl("keep").status == miniredis::storage::TtlStatus::Expiring);
+    CHECK(isSuccess(run(processor, CommandType::GET, {"keep"}), "1"));
+    storage.setWriteGuard({});
+    CHECK(isSuccess(run(processor, CommandType::SET, {"keep", "2"}), "OK"));
+}
+
 void infoReportsTheLimitAndCounters()
 {
     StorageEngine storage;
@@ -993,6 +1028,7 @@ int main()
         {"TTL commands validate arguments", ttlCommandsValidateArguments},
         {"expired keys across commands", expiredKeysAcrossCommands},
         {"writes over the limit are refused", writesOverTheLimitAreRefused},
+        {"writes refused by the write guard", writesRefusedByTheWriteGuard},
         {"INFO reports the limit and counters", infoReportsTheLimitAndCounters},
         {"MGET refreshes recency in order", mgetRefreshesRecencyInOrder},
         {"HELP lists every command", helpListsEveryCommand},

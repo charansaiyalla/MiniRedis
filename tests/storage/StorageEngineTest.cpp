@@ -9,7 +9,10 @@
 #include "storage/MemoryLimit.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <future>
+#include <thread>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -24,6 +27,7 @@
 #include <vector>
 
 using miniredis::storage::StorageEngine;
+using miniredis::storage::WriteRefusedError;
 
 namespace {
 
@@ -1608,11 +1612,189 @@ void scanPages()
     CHECK(store.scan("zzz", "", 10, 10).entries.empty());
 }
 
+// --- Write guard (the commit point) -------------------------------------------
+
+// Every client write is refused by the guard without changing anything,
+// even expired keys, and without journaling; replication and recovery paths
+// are not guarded.
+void writeGuardRefusesEveryWriteWithoutChanges()
+{
+    auto clock = std::chrono::steady_clock::time_point{} + std::chrono::hours(1);
+    StorageEngine store([&clock] { return clock; });
+    store.set("keep", "1");
+    store.set("ttl", "2", std::chrono::milliseconds(100));
+    store.set("gone", "3", std::chrono::milliseconds(10));
+    clock += std::chrono::milliseconds(50); // "gone" has expired, not yet reclaimed
+    std::size_t journaled = 0;
+    store.setJournal([&journaled](std::vector<miniredis::storage::Mutation>& group) { journaled += group.size(); });
+    std::size_t guardCalls = 0;
+    store.setWriteGuard([&guardCalls]() -> std::optional<std::string> {
+        ++guardCalls;
+        return std::string("CLUSTERDOWN no lease");
+    });
+    const auto before = store.snapshot();
+    const std::uint64_t expiredBefore = store.stats().expiredKeys;
+    CHECK_THROWS_AS(store.set("keep", "x"), WriteRefusedError);
+    CHECK_THROWS_AS(store.set("new", "x", std::chrono::milliseconds(5)), WriteRefusedError);
+    CHECK_THROWS_AS(store.setMany({{"keep", "x"}, {"other", "y"}}), WriteRefusedError);
+    CHECK_THROWS_AS((void)store.incrementBy("keep", 1), WriteRefusedError);
+    CHECK_THROWS_AS((void)store.remove("keep"), WriteRefusedError);
+    CHECK_THROWS_AS((void)store.expire("keep", std::chrono::milliseconds(1)), WriteRefusedError);
+    CHECK_THROWS_AS((void)store.persist("ttl"), WriteRefusedError);
+    CHECK_THROWS_AS(store.clear(), WriteRefusedError);
+    const miniredis::storage::Mutation imported{miniredis::storage::Mutation::Kind::Set, "imported", "v", 99,
+                                                std::nullopt};
+    CHECK_THROWS_AS((void)store.applyGroup({imported}, StorageEngine::Ownership::Required), WriteRefusedError);
+    CHECK(guardCalls == 9);
+    try {
+        store.set("keep", "x");
+    } catch (const WriteRefusedError& e) {
+        CHECK(std::string(e.what()) == "CLUSTERDOWN no lease");
+    }
+    const auto after = store.snapshot();
+    CHECK(after.lastVersion == before.lastVersion);
+    CHECK(after.entries.size() == before.entries.size());
+    for (std::size_t i = 0; i < after.entries.size() && i < before.entries.size(); ++i) {
+        CHECK(after.entries[i].key == before.entries[i].key);
+        CHECK(after.entries[i].value == before.entries[i].value);
+        CHECK(after.entries[i].version == before.entries[i].version);
+    }
+    CHECK(store.stats().expiredKeys == expiredBefore); // the expired key was not even reclaimed
+    CHECK(journaled == 0);
+    CHECK(store.verifyIntegrity());
+
+    // Not guarded: a replication stream, a full sync, recovery and expiry.
+    CHECK(store.applyGroup({imported}) == 1);
+    CHECK(store.get("imported") == "v");
+    CHECK(store.applyMutation({miniredis::storage::Mutation::Kind::Delete, "imported", {}, 0, std::nullopt}));
+    CHECK(store.removeExpired(10) == 1);
+    store.replaceAll({{"only", "1", 7, std::nullopt}}, 7);
+    CHECK(store.get("only") == "1");
+    CHECK(guardCalls == 10); // only the refused set above
+
+    // Removing the guard allows writes again.
+    store.setWriteGuard({});
+    store.set("keep", "x");
+    CHECK(store.get("keep") == "x");
+}
+
+// The guard runs under the engine's lock, in the same critical section as
+// the change: a write that started while the store was owned, but reached
+// the lock after ownership was lost, is refused and changes nothing.
+void writeWaitingForTheLockIsRefusedAfterOwnershipLoss()
+{
+    StorageEngine store;
+    std::atomic<bool> owned{true};
+    std::atomic<bool> guardRanWhileOwned{false};
+    store.setWriteGuard([&]() -> std::optional<std::string> {
+        if (owned.load()) {
+            guardRanWhileOwned = true;
+            return std::nullopt;
+        }
+        return std::string("CLUSTERDOWN lease expired");
+    });
+    std::promise<void> lockHeld;
+    std::promise<void> release;
+    std::shared_future<void> released = release.get_future().share();
+    // Thread A holds the engine's lock (snapshot's callback runs under it).
+    std::thread holder([&] {
+        (void)store.snapshot([&] {
+            lockHeld.set_value();
+            released.wait();
+        });
+    });
+    lockHeld.get_future().wait();
+    // Thread B starts a write while the store is still owned; it must wait
+    // for the lock.
+    std::promise<void> writerStarted;
+    std::atomic<int> outcome{0}; // 1 written, 2 refused, 3 other
+    std::thread writer([&] {
+        writerStarted.set_value();
+        try {
+            store.set("late", "value");
+            outcome = 1;
+        } catch (const WriteRefusedError&) {
+            outcome = 2;
+        } catch (...) {
+            outcome = 3;
+        }
+    });
+    writerStarted.get_future().wait();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50)); // let B block on the lock
+    CHECK(outcome.load() == 0);                                 // still waiting
+    owned = false;                                              // the lease runs out meanwhile
+    release.set_value();
+    holder.join();
+    writer.join();
+    CHECK(outcome.load() == 2);
+    CHECK(!guardRanWhileOwned.load());
+    CHECK(!store.exists("late"));
+    CHECK(store.snapshot().lastVersion == 0);
+}
+
+// Writers keep writing while ownership is lost: every write that changed
+// the store was acknowledged, every refused write changed nothing, and
+// nothing changes after the loss.
+void ownershipLossDuringConcurrentWrites()
+{
+    for (int round = 0; round < 20; ++round) {
+        StorageEngine store;
+        std::atomic<bool> owned{true};
+        store.setWriteGuard([&]() -> std::optional<std::string> {
+            return owned.load() ? std::nullopt : std::optional<std::string>("CLUSTERDOWN lost");
+        });
+        std::atomic<std::size_t> journaled{0};
+        store.setJournal([&](std::vector<miniredis::storage::Mutation>& group) { journaled += group.size(); });
+        constexpr int kWriters = 4;
+        std::atomic<bool> stop{false};
+        std::atomic<std::size_t> acknowledged{0};
+        std::atomic<std::size_t> refused{0};
+        std::vector<std::thread> writers;
+        for (int w = 0; w < kWriters; ++w) {
+            writers.emplace_back([&, w] {
+                for (std::uint64_t i = 0; !stop.load(); ++i) {
+                    const std::string key = "w" + std::to_string(w) + ":" + std::to_string(i % 64);
+                    try {
+                        if (i % 3 == 0) {
+                            (void)store.incrementBy("counter" + std::to_string(w), 1);
+                        } else {
+                            store.set(key, std::to_string(i));
+                        }
+                        ++acknowledged;
+                    } catch (const WriteRefusedError&) {
+                        ++refused;
+                    }
+                }
+            });
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        owned = false;
+        // Every write that reaches its commit point from now on is refused.
+        const auto atLoss = store.snapshot();
+        const std::size_t acknowledgedAtLoss = acknowledged.load();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        stop = true;
+        for (std::thread& writer : writers) {
+            writer.join();
+        }
+        const auto end = store.snapshot();
+        CHECK(end.lastVersion == atLoss.lastVersion);
+        CHECK(end.entries.size() == atLoss.entries.size());
+        CHECK(refused.load() > 0);
+        // A write acknowledged after the snapshot committed before it (at
+        // most one per writer was between its commit and its return).
+        CHECK(acknowledged.load() <= acknowledgedAtLoss + kWriters);
+        CHECK(journaled.load() == acknowledged.load()); // one mutation per acknowledged write, none otherwise
+        CHECK(end.lastVersion == acknowledged.load());  // every acknowledged write, and only those, got a version
+        CHECK(store.verifyIntegrity());
+    }
+}
+
 } // namespace
 
 int main()
 {
-    const std::vector<std::pair<const char*, std::function<void()>>> tests = {
+    std::vector<std::pair<const char*, std::function<void()>>> tests = {
         {"insert new key", insertNewKey},
         {"retrieve existing key", retrieveExistingKey},
         {"update existing key", updateExistingKey},
@@ -1698,6 +1880,10 @@ int main()
         {"scan pages", scanPages},
     };
 
+    tests.push_back({"write guard refuses every write without changes", writeGuardRefusesEveryWriteWithoutChanges});
+    tests.push_back({"write waiting for the lock is refused after ownership loss",
+                     writeWaitingForTheLockIsRefusedAfterOwnershipLoss});
+    tests.push_back({"ownership loss during concurrent writes", ownershipLossDuringConcurrentWrites});
     std::size_t failedTests = 0;
     for (const auto& [name, test] : tests) {
         const int failuresBefore = g_failedChecks;

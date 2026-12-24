@@ -419,7 +419,15 @@ void PersistenceManager::start(miniredis::storage::StorageEngine& engine)
         currentSegment_ = nextSegment_++;
         writerSegment_ = currentSegment_;
     }
-    openSegment(currentSegment_); // before the threads: errors surface here
+    try {
+        openSegment(currentSegment_); // before the threads: errors surface here
+    } catch (...) {
+        // Not started after all: stop() (and the destructor) then have
+        // nothing to undo, and the caller reports the error.
+        const std::lock_guard lock(mutex_);
+        started_ = false;
+        throw;
+    }
     engine_ = &engine;
     engine.setJournal([this](std::vector<Mutation>& group) { append(group); });
     writer_ = std::thread([this] { writerLoop(); });
@@ -444,7 +452,14 @@ void PersistenceManager::append(std::vector<Mutation>& group)
     }
     Chunk& chunk = chunks_.back();
     const std::size_t before = chunk.bytes.size();
-    appendAofRecord(chunk.bytes, sequence, group, wallNowMs());
+    try {
+        appendAofRecord(chunk.bytes, sequence, group, wallNowMs());
+    } catch (const std::exception& error) {
+        chunk.bytes.resize(before);
+        fail(std::string("cannot record a write: ") + error.what());
+        t_lastSequence = sequence; // never synced: afterWrite reports it
+        return;
+    }
     chunk.lastSequence = sequence;
     const std::size_t added = chunk.bytes.size() - before;
     bufferedBytes_ += added;
@@ -479,7 +494,7 @@ void PersistenceManager::writerLoop()
             if (config_.fsync == FsyncPolicy::EverySecond && writtenSequence_ > syncedSequence_) {
                 writerWake_.wait_until(lock, lastSync + std::chrono::seconds(1));
             } else {
-                writerWake_.wait(lock, [this] { return !chunks_.empty() || stopping_; });
+                writerWake_.wait(lock, [this] { return !chunks_.empty() || stopping_ || forceSync_; });
             }
         }
         std::deque<Chunk> work;
@@ -490,6 +505,7 @@ void PersistenceManager::writerLoop()
         }
         const bool finishing = stopping_ && work.empty();
         const bool unsynced = writtenSequence_ > syncedSequence_;
+        const bool forced = std::exchange(forceSync_, false);
         const bool failedAlready = failed_;
         lock.unlock();
 
@@ -524,7 +540,7 @@ void PersistenceManager::writerLoop()
                     written = std::max(written, chunk.lastSequence);
                 }
                 const bool syncDue =
-                    finishing || (config_.fsync == FsyncPolicy::Always && wrote) ||
+                    finishing || (forced && (wrote || unsynced)) || (config_.fsync == FsyncPolicy::Always && wrote) ||
                     (config_.fsync == FsyncPolicy::EverySecond && (wrote || unsynced) &&
                      Clock::now() - lastSync >= std::chrono::seconds(1));
                 if (syncDue && segmentFile_.isOpen()) {
@@ -703,7 +719,9 @@ void PersistenceManager::stop()
     // No more appends (waits for any write in progress). A write that still
     // reaches the engine is marked, so afterWrite reports it as not persisted
     // instead of acknowledging it.
-    engine_->setJournal([](std::vector<Mutation>&) { t_lastSequence = kNotPersisted; });
+    if (engine_ != nullptr) {
+        engine_->setJournal([](std::vector<Mutation>&) { t_lastSequence = kNotPersisted; });
+    }
     {
         const std::lock_guard lock(mutex_);
         stopping_ = true;
@@ -746,6 +764,34 @@ PersistenceStatus PersistenceManager::status() const
     status.lastSnapshotError = lastSnapshotError_;
     status.recovery = recovery_;
     return status;
+}
+
+std::optional<std::string> PersistenceManager::syncAll()
+{
+    std::unique_lock lock(mutex_);
+    const auto problem = [this]() -> std::optional<std::string> {
+        if (failed_) {
+            return "persistence failure (" + failure_ + ")";
+        }
+        if (stopping_ || stopped_ || !started_) {
+            return std::string("persistence is closed");
+        }
+        return std::nullopt;
+    };
+    if (auto refused = problem()) {
+        return refused;
+    }
+    const std::uint64_t target = nextSequence_ - 1;
+    if (syncedSequence_ >= target) {
+        return std::nullopt;
+    }
+    forceSync_ = true;
+    writerWake_.notify_all();
+    progress_.wait(lock, [&] { return syncedSequence_ >= target || failed_ || stopping_ || stopped_; });
+    if (syncedSequence_ >= target) {
+        return std::nullopt;
+    }
+    return problem().value_or("persistence is closed");
 }
 
 std::optional<std::string> PersistenceManager::beforeWrite()

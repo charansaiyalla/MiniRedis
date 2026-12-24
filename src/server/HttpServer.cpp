@@ -1,5 +1,6 @@
 #include "server/HttpServer.hpp"
 
+#include "cluster/ClusterNode.hpp"
 #include "log/Logger.hpp"
 #include "metrics/Metrics.hpp"
 #include "parser/CommandTable.hpp"
@@ -8,12 +9,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <charconv>
 #include <limits>
 #include <chrono>
 #include <exception>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -69,6 +72,137 @@ json commandResultToJson(const CommandResult& result)
     return json{{"status", "error"}, {"error", "Unknown command status."}};
 }
 
+json clusterJson(const miniredis::cluster::ClusterStatus& s)
+{
+    using namespace miniredis::cluster;
+    json members = json::array();
+    for (const auto& m : s.members) {
+        const NodeInfo& i = m.info;
+        members.push_back(json{
+            {"id", i.id},
+            {"self", m.self},
+            {"state", std::string(nodeStateName(m.state))},
+            {"role", std::string(roleName(i.role))},
+            {"bus", i.bus.text()},
+            {"clientHost", i.clientHost},
+            {"respPort", i.respPort},
+            {"tcpPort", i.tcpPort},
+            {"httpPort", i.httpPort},
+            {"epoch", i.epoch},
+            {"group", i.group},
+            {"primaryId", i.primaryId},
+            {"replOffset", i.replOffset},
+            {"fenced", i.fenced},
+            {"synced", i.synced},
+            {"mapVersion", i.mapVersion},
+            {"startedUnixMs", i.startedUnixMs},
+            {"lastHeardMsAgo", m.lastHeardMsAgo},
+            {"failures", m.failures},
+            {"lastError", m.lastError},
+        });
+    }
+    const ReplicationStatus& r = s.replication;
+    json replicas = json::array();
+    for (const auto& replica : r.replicas) {
+        replicas.push_back(json{{"id", replica.id},
+                                {"address", replica.address},
+                                {"ackedOffset", replica.ackedOffset},
+                                {"lagRecords", replica.lagRecords},
+                                {"lastSeenMsAgo", replica.lastSeenMsAgo},
+                                {"online", replica.online},
+                                {"fullSync", replica.fullSync}});
+    }
+    json ranges = json::array();
+    for (const auto& [range, owner] : s.ranges) {
+        ranges.push_back(json{{"first", range.first}, {"last", range.last}, {"owner", owner}});
+    }
+    json migrations = json::array();
+    for (const auto& m : s.migrations) {
+        migrations.push_back(json{{"id", m.id},
+                                  {"ranges", m.ranges},
+                                  {"source", m.source},
+                                  {"target", m.target},
+                                  {"phase", std::string(migrationPhaseName(m.phase))},
+                                  {"keysTotal", m.keysTotal},
+                                  {"keysCopied", m.keysCopied},
+                                  {"bytesCopied", m.bytesCopied},
+                                  {"error", m.error},
+                                  {"startedUnixMs", m.startedUnixMs},
+                                  {"finishedUnixMs", m.finishedUnixMs}});
+    }
+    const ClusterCounters& c = s.counters;
+    return json{
+        {"enabled", true},
+        {"name", s.name},
+        {"self", s.self},
+        {"state", std::string(nodeStateName(s.state))},
+        {"health", s.health},
+        {"problems", s.problems},
+        {"members", std::move(members)},
+        {"replication",
+         json{{"role", std::string(roleName(r.role))},
+              {"epoch", r.epoch},
+              {"fenced", r.fenced},
+              {"fenceReason", r.fenceReason},
+              {"replId", r.replId},
+              {"offset", r.offset},
+              {"backlogFirstOffset", r.backlogFirstOffset},
+              {"backlogBytes", r.backlogBytes},
+              {"minReplicas", r.minReplicas},
+              {"replicas", std::move(replicas)},
+              {"primaryAddress", r.primaryAddress},
+              {"primaryId", r.primaryId},
+              {"linkState", r.linkState},
+              {"synced", r.synced},
+              {"primaryOffset", r.primaryOffset},
+              {"lagRecords", r.lagRecords},
+              {"lagMs", r.lagMs},
+              {"syncBytesDone", r.syncBytesDone},
+              {"syncBytesTotal", r.syncBytesTotal},
+              {"fullSyncs", r.fullSyncs},
+              {"partialSyncs", r.partialSyncs},
+              {"lastError", r.lastError},
+              {"coordination", json{{"coordinated", r.coordinated},
+                                    {"voters", r.voters},
+                                    {"quorum", r.quorum},
+                                    {"voter", r.voter},
+                                    {"leaseMs", r.leaseMs},
+                                    {"writeLease", r.writeLease},
+                                    {"leaseMsLeft", r.leaseMsLeft},
+                                    {"leaseConfirmedBy", r.leaseConfirmedBy}}}}},
+        {"shards",
+         json{{"version", s.mapVersion},
+              {"hash", s.mapHash},
+              {"slotsAssigned", s.slotsAssigned},
+              {"slotCount", kSlotCount},
+              {"conflict", s.mapConflict},
+              {"conflictDetail", s.mapConflictDetail},
+              {"ranges", std::move(ranges)}}},
+        {"migrations", std::move(migrations)},
+        {"counters",
+         json{{"forwarded", c.forwarded},
+              {"forwardFailures", c.forwardFailures},
+              {"routingErrors", c.routingErrors},
+              {"crossSlot", c.crossSlot},
+              {"staleRoutes", c.staleRoutes},
+              {"heartbeatsSent", c.heartbeatsSent},
+              {"heartbeatFailures", c.heartbeatFailures},
+              {"busAuthFailures", c.busAuthFailures},
+              {"busProtocolErrors", c.busProtocolErrors},
+              {"fullSyncs", c.fullSyncs},
+              {"partialSyncs", c.partialSyncs},
+              {"promotions", c.promotions},
+              {"demotions", c.demotions},
+              {"ackTimeouts", c.ackTimeouts},
+              {"migrationsDone", c.migrationsDone},
+              {"migrationsFailed", c.migrationsFailed},
+              {"keysMigrated", c.keysMigrated},
+              {"votesGranted", c.votesGranted},
+              {"votesRefused", c.votesRefused},
+              {"leaseLosses", c.leaseLosses}}},
+    };
+}
+
 // The methods each API path supports (OPTIONS is answered for every path by
 // the CORS handler), or nullptr for an unknown path.
 const char* allowedMethods(const std::string& path)
@@ -77,7 +211,7 @@ const char* allowedMethods(const std::string& path)
         return "POST, OPTIONS";
     }
     if (path == "/api/health" || path == "/api/keys" || path == "/api/stats" || path == "/api/session" ||
-        path == "/api/metrics" || path == "/metrics" || path == "/api/info") {
+        path == "/api/metrics" || path == "/metrics" || path == "/api/info" || path == "/api/cluster") {
         return "GET, OPTIONS";
     }
     if (path == "/api/users") {
@@ -260,6 +394,50 @@ bool isOriginAllowed(const ServerConfig& config, const std::string& origin)
                        [&origin](const std::string& allowed) { return allowed == "*" || allowed == origin; });
 }
 
+// The host name of a Host header or an origin, lower-cased, without the
+// port and the scheme ("[::1]" keeps its brackets).
+std::string hostNameOf(std::string_view text)
+{
+    if (const std::size_t scheme = text.find("://"); scheme != std::string_view::npos) {
+        text.remove_prefix(scheme + 3);
+    }
+    std::size_t end = text.size();
+    if (!text.empty() && text.front() == '[') {
+        end = std::min(text.size(), text.find(']') == std::string_view::npos ? text.size() : text.find(']') + 1);
+    } else if (const std::size_t colon = text.find(':'); colon != std::string_view::npos) {
+        end = colon;
+    }
+    std::string name(text.substr(0, end));
+    std::transform(name.begin(), name.end(), name.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return name;
+}
+
+bool isLoopbackName(const std::string& name)
+{
+    return name == "localhost" || (name.size() > 10 && name.ends_with(".localhost")) || name.starts_with("127.") ||
+           name == "[::1]" || name == "::1";
+}
+
+// DNS rebinding: a page on a hostile domain whose name later resolves to
+// 127.0.0.1 is "same-origin" with this server for the browser, so it could
+// read the API (when authentication is off). A server that listens on the
+// loopback interface therefore answers only requests addressed to a
+// loopback name (or to the host of an allowed origin). Requests without a
+// Host header are not from browsers and are not affected.
+bool isHostAllowed(const ServerConfig& config, const std::string& host)
+{
+    if (host.empty() || !isLoopbackName(hostNameOf(config.host))) {
+        return true;
+    }
+    const std::string name = hostNameOf(host);
+    if (isLoopbackName(name)) {
+        return true;
+    }
+    return std::any_of(config.allowedOrigins.begin(), config.allowedOrigins.end(),
+                       [&name](const std::string& allowed) { return allowed != "*" && hostNameOf(allowed) == name; });
+}
+
 } // namespace
 
 struct HttpServer::Impl {
@@ -295,6 +473,7 @@ struct HttpServer::Impl {
     MiniRedisService& service;
     ServerConfig config;
     miniredis::security::Security* security;
+    std::atomic<miniredis::cluster::ClusterNode*> cluster{nullptr};
     RateLimiter limiter;
     HealthMonitor health;
     // HTTP metrics, in the service's registry.
@@ -466,6 +645,11 @@ void HttpServer::Impl::configure()
         res.set_header("Referrer-Policy", "no-referrer");
         res.set_header("Cache-Control", "no-store");
 
+        if (!isHostAllowed(config, req.get_header_value("Host"))) {
+            sendError(res, 421, "Host not allowed: this server listens on a loopback address and answers only "
+                                "requests addressed to localhost.");
+            return httplib::Server::HandlerResponse::Handled;
+        }
         const std::string origin = req.get_header_value("Origin");
         const bool allowed = !origin.empty() && isOriginAllowed(config, origin);
         if (allowed) {
@@ -633,6 +817,20 @@ void HttpServer::Impl::configure()
         sendJson(res, 200, body);
     });
 
+    // Cluster overview for the GUI (docs/cluster.md). Administrative actions
+    // are CLUSTER subcommands sent through /api/command (admin role).
+    server.Get("/api/cluster", [this](const httplib::Request& req, httplib::Response& res) {
+        if (!authorize(req, res, Access::Read)) {
+            return;
+        }
+        miniredis::cluster::ClusterNode* node = cluster.load();
+        if (node == nullptr) {
+            sendJson(res, 200, json{{"enabled", false}});
+            return;
+        }
+        sendJson(res, 200, clusterJson(node->status()));
+    });
+
     server.Get("/api/stats", [this](const httplib::Request& req, httplib::Response& res) {
         if (!authorize(req, res, Access::Read)) {
             return;
@@ -740,12 +938,22 @@ void HttpServer::Impl::handleCommand(const httplib::Request& req, httplib::Respo
         return;
     }
     // The access the command needs; an unknown command needs only a login
-    // (the processor then reports it as unknown).
-    const std::size_t start = command.find_first_not_of(" \t");
+    // (the processor then reports it as unknown). The separators are the
+    // parser's (std::isspace), so this check sees the command the parser
+    // will run.
+    constexpr const char* kSpace = " \t\n\v\f\r";
+    const std::size_t start = command.find_first_not_of(kSpace);
     const std::string name =
-        start == std::string::npos ? std::string() : command.substr(start, command.find_first_of(" \t", start) - start);
+        start == std::string::npos ? std::string() : command.substr(start, command.find_first_of(kSpace, start) - start);
     const auto* info = miniredis::parser::findCommand(name);
-    const Access access = info != nullptr ? miniredis::security::commandAccess(info->type) : Access::Read;
+    std::string subcommand;
+    if (const std::size_t end = command.find_first_of(kSpace, start); start != std::string::npos && end != std::string::npos) {
+        const std::size_t from = command.find_first_not_of(kSpace, end);
+        if (from != std::string::npos) {
+            subcommand = command.substr(from, command.find_first_of(kSpace, from) - from);
+        }
+    }
+    const Access access = info != nullptr ? miniredis::security::requestAccess(info->type, subcommand) : Access::Read;
     if (!authorize(req, res, access == Access::Public ? Access::Read : access)) {
         return;
     }
@@ -917,9 +1125,10 @@ void HttpServer::Impl::configureSecurityRoutes()
             }
             if (body.contains("password")) {
                 security->users().setPassword(name, body["password"].get<std::string>());
-                if (!self) {
-                    security->sessions().removeUser(name); // a reset password logs the user out
-                }
+                // A changed password logs the user out everywhere (sessions
+                // here, connections at their next command), except the
+                // session that changed its own password.
+                security->sessions().removeUser(name, self ? cookieValue(req, kSessionCookie) : std::string());
                 log::info("security", "'" + who->user + "' changed the password of '" + name + "'");
             }
         } catch (const miniredis::security::SecurityError& error) {
@@ -978,6 +1187,11 @@ bool HttpServer::listen()
 void HttpServer::stop()
 {
     impl_->server.stop();
+}
+
+void HttpServer::setCluster(miniredis::cluster::ClusterNode* cluster) noexcept
+{
+    impl_->cluster.store(cluster);
 }
 
 HealthMonitor& HttpServer::health()

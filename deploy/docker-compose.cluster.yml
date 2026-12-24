@@ -1,0 +1,166 @@
+# A three-node MiniRedis cluster (docs/deployment.md#docker-compose-cluster).
+#
+#   cp deploy/.env.example deploy/.env      # then put your own secrets in it
+#   docker compose -f deploy/docker-compose.cluster.yml --env-file deploy/.env up -d --build
+#   docker compose -f deploy/docker-compose.cluster.yml --env-file deploy/.env ps
+#
+# Topology: node1 runs MiniRedisServer (HTTP API for the web GUI, plus the
+# TCP and RESP ports); node2 and node3 run MiniRedisTcpServer. All three are
+# primaries; assign the hash slots once with CLUSTER SETUP (see the docs).
+# The "replicas" profile adds a replica of node1:
+#   docker compose ... --profile replicas up -d
+#
+# Networks:
+#   cluster-bus  internal (no route to the host or the internet). Each node's
+#                cluster bus listens only on its fixed address here, so
+#                internal traffic is never reachable from the client side.
+#   clients      client traffic. Ports are published on the host's loopback
+#                interface only; put a TLS proxy in front for remote access.
+#
+# Secure defaults: authentication on (every node), no default secrets
+# (compose refuses to start without them), non-root containers, persistence
+# with fsync every second, data on named volumes.
+
+x-node: &node
+  build:
+    context: ..
+    dockerfile: Dockerfile
+  image: miniredis:local
+  restart: unless-stopped
+  # docker stop sends SIGTERM: the node announces it is leaving, finishes
+  # accepted commands, writes its final snapshot and exits 0.
+  stop_grace_period: 30s
+
+x-environment: &environment
+  MINIREDIS_CLUSTER: "on"
+  MINIREDIS_CLUSTER_NAME: miniredis
+  MINIREDIS_CLUSTER_SECRET: ${MINIREDIS_CLUSTER_SECRET:?set MINIREDIS_CLUSTER_SECRET in deploy/.env}
+  MINIREDIS_CLUSTER_PORT: "16381"
+  # Every node of the cluster. A node must not list its own address (it
+  # refuses to start), so node1-3 each override this with the other two.
+  MINIREDIS_CLUSTER_PEERS: 172.28.0.11:16381,172.28.0.12:16381,172.28.0.13:16381
+  MINIREDIS_AUTH: "on"
+  MINIREDIS_ADMIN_PASSWORD: ${MINIREDIS_ADMIN_PASSWORD:?set MINIREDIS_ADMIN_PASSWORD in deploy/.env}
+  MINIREDIS_PERSISTENCE: "on"
+  MINIREDIS_AOF_FSYNC: everysec
+  MINIREDIS_DATA_DIR: /data
+  MINIREDIS_TCP_HOST: 0.0.0.0
+  MINIREDIS_TCP_PORT: "6380"
+  MINIREDIS_RESP_HOST: 0.0.0.0
+  MINIREDIS_RESP_PORT: "6381"
+  MINIREDIS_LOG_LEVEL: info
+
+# The TCP servers have no HTTP endpoint: the check is that RESP accepts
+# connections (bash's /dev/tcp, no extra tools in the image).
+x-tcp-healthcheck: &tcp-healthcheck
+  test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/6381"]
+  interval: 10s
+  timeout: 3s
+  retries: 3
+  start_period: 20s
+
+services:
+  node1:
+    <<: *node
+    command: ["/usr/local/bin/MiniRedisServer"]
+    environment:
+      <<: *environment
+      MINIREDIS_CLUSTER_HOST: 172.28.0.11
+      MINIREDIS_CLUSTER_PEERS: 172.28.0.12:16381,172.28.0.13:16381
+      MINIREDIS_HOST: 0.0.0.0
+      PORT: "8080"
+      MINIREDIS_ALLOWED_ORIGINS: ${MINIREDIS_ALLOWED_ORIGINS:-http://localhost:5173}
+    networks:
+      cluster-bus:
+        ipv4_address: 172.28.0.11
+      clients: {}
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:6381:6381"
+    volumes:
+      - node1-data:/data
+    # GET /api/health is public and answers 503 when a component is down.
+    healthcheck:
+      test: ["CMD", "bash", "-c",
+             "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /api/health HTTP/1.0\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+
+  node2:
+    <<: *node
+    command: ["/usr/local/bin/MiniRedisTcpServer"]
+    environment:
+      <<: *environment
+      MINIREDIS_CLUSTER_HOST: 172.28.0.12
+      MINIREDIS_CLUSTER_PEERS: 172.28.0.11:16381,172.28.0.13:16381
+    networks:
+      cluster-bus:
+        ipv4_address: 172.28.0.12
+      clients: {}
+    ports:
+      - "127.0.0.1:6382:6381"
+    volumes:
+      - node2-data:/data
+    healthcheck: *tcp-healthcheck
+    # Not required (nodes reconnect with backoff), but a tidy start.
+    depends_on:
+      node1:
+        condition: service_healthy
+
+  node3:
+    <<: *node
+    command: ["/usr/local/bin/MiniRedisTcpServer"]
+    environment:
+      <<: *environment
+      MINIREDIS_CLUSTER_HOST: 172.28.0.13
+      MINIREDIS_CLUSTER_PEERS: 172.28.0.11:16381,172.28.0.12:16381
+    networks:
+      cluster-bus:
+        ipv4_address: 172.28.0.13
+      clients: {}
+    ports:
+      - "127.0.0.1:6383:6381"
+    volumes:
+      - node3-data:/data
+    healthcheck: *tcp-healthcheck
+    depends_on:
+      node1:
+        condition: service_healthy
+
+  replica1:
+    <<: *node
+    profiles: ["replicas"]
+    command: ["/usr/local/bin/MiniRedisTcpServer"]
+    environment:
+      <<: *environment
+      MINIREDIS_CLUSTER_HOST: 172.28.0.21
+      MINIREDIS_CLUSTER_ROLE: replica
+      MINIREDIS_REPLICA_OF: 172.28.0.11:16381
+    networks:
+      cluster-bus:
+        ipv4_address: 172.28.0.21
+      clients: {}
+    ports:
+      - "127.0.0.1:6391:6381"
+    volumes:
+      - replica1-data:/data
+    healthcheck: *tcp-healthcheck
+    depends_on:
+      node1:
+        condition: service_healthy
+
+networks:
+  cluster-bus:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+  clients: {}
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:
+  replica1-data:

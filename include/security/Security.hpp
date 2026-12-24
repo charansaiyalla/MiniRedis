@@ -65,6 +65,10 @@ enum class Access {
 // The access a data command needs. Every CommandType is classified here;
 // an unclassified value is Denied.
 [[nodiscard]] Access commandAccess(miniredis::parser::CommandType type) noexcept;
+// What one request needs: commandAccess(type), except for CLUSTER, where
+// the read-only subcommands (INFO, NODES, HEALTH, SHARDS, ROUTING, KEYSLOT,
+// MIGRATIONS, REPLICATION, MYID, HELP) need Read and every other one Admin.
+[[nodiscard]] Access requestAccess(miniredis::parser::CommandType type, std::string_view subcommand) noexcept;
 [[nodiscard]] bool allows(Role role, Access access) noexcept;
 
 // --- Cryptography (libsodium) ------------------------------------------------
@@ -84,6 +88,10 @@ void useMinimumHashCostForTesting();
 
 // `bytes` random bytes from the operating system's secure source, as hex.
 [[nodiscard]] std::string randomToken(std::size_t bytes = 32);
+// HMAC-SHA-256 of `message` under `key` (libsodium), as 64 hex characters.
+// The cluster's node-to-node handshake proves knowledge of the shared
+// cluster secret with it.
+[[nodiscard]] std::string hmacSha256Hex(std::string_view key, std::string_view message);
 // Equality that takes the same time wherever the first difference is.
 [[nodiscard]] bool constantTimeEquals(std::string_view a, std::string_view b) noexcept;
 
@@ -186,7 +194,9 @@ public:
     // The session for `token`, refreshed; nullopt if unknown or expired.
     [[nodiscard]] std::optional<Session> touch(const std::string& token, Clock::time_point now);
     void remove(const std::string& token);
-    void removeUser(const std::string& user);
+    // Removes every session of `user`, except the one of `keepToken` (if
+    // given: the session that changed its own password stays logged in).
+    void removeUser(const std::string& user, const std::string& keepToken = {});
     [[nodiscard]] std::size_t size() const;
 
 private:
@@ -274,6 +284,9 @@ private:
 // The login state of one TCP connection.
 struct ClientSession {
     std::optional<std::string> user;
+    // The user's password hash when this connection logged in: a password
+    // change elsewhere (or by an administrator) logs the connection out.
+    std::string passwordHash;
 };
 
 // Runs before every request of a TCP connection. Handles the security

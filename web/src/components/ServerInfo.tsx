@@ -4,7 +4,7 @@ import type { ApiClient } from '../api/client.ts';
 import { usePolling } from '../hooks/usePolling.ts';
 import { formatCount, formatDuration } from '../lib/format.ts';
 import { Freshness } from './Freshness.tsx';
-import { DisconnectedNotice } from './Notice.tsx';
+import { DisconnectedNotice, RequestErrorNotice } from './Notice.tsx';
 
 interface ServerInfoProps {
   client: ApiClient;
@@ -40,7 +40,7 @@ export function ServerInfo({ client, connected, paused, onRequestFailed }: Serve
       </div>
 
       {!connected && <DisconnectedNotice apiUrl={client.baseUrl} />}
-      {connected && info.error !== undefined && <DisconnectedNotice apiUrl={client.baseUrl} detail={info.error} />}
+      {connected && info.error !== undefined && <RequestErrorNotice detail={info.error} hasData={info.data !== undefined} />}
       {connected && data === undefined && info.error === undefined && <p className="muted">Loading…</p>}
 
       {data !== undefined && (

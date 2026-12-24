@@ -19,6 +19,7 @@ enum class ArgumentRule {
     KeyAndArgument, // a key and one more word:     EXPIRE key seconds
     Keys,           // one or more keys:            MGET key [key ...]
     KeyValuePairs,  // one or more key-value pairs: MSET key value [key value ...]
+    Subcommand,     // a subcommand and its words:  CLUSTER INFO
 };
 
 // Everything MiniRedis knows about one command.

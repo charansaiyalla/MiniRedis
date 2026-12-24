@@ -145,7 +145,7 @@ endif()
 # loading, validation and runtime reload (config/Config.hpp). Used by every
 # program that reads server settings.
 add_library(miniredis_config STATIC src/config/Config.cpp)
-target_link_libraries(miniredis_config PUBLIC miniredis_net PRIVATE miniredis_warnings)
+target_link_libraries(miniredis_config PUBLIC miniredis_net miniredis_cluster PRIVATE miniredis_warnings)
 
 add_executable(MiniRedisTcpServer src/tcp_server_main.cpp)
 target_link_libraries(MiniRedisTcpServer PRIVATE miniredis_config miniredis_warnings)
@@ -153,6 +153,23 @@ target_link_libraries(MiniRedisTcpServer PRIVATE miniredis_config miniredis_warn
 # Reusable RESP client library (client/Client.hpp).
 add_library(miniredis_client STATIC src/client/Client.cpp)
 target_link_libraries(miniredis_client PUBLIC miniredis_net PRIVATE miniredis_warnings)
+
+# Clustering: membership, replication and sharding (docs/cluster.md). The
+# cluster bus reuses the TCP server and the RESP client.
+add_library(
+    miniredis_cluster STATIC
+    src/cluster/ClusterTypes.cpp
+    src/cluster/ShardMap.cpp
+    src/cluster/NodeStore.cpp
+    src/cluster/Membership.cpp
+    src/cluster/ReplicationLog.cpp
+    src/cluster/Coordination.cpp
+    src/cluster/ClusterNode.cpp
+    src/cluster/Replication.cpp
+    src/cluster/Promotion.cpp
+    src/cluster/Sharding.cpp
+)
+target_link_libraries(miniredis_cluster PUBLIC miniredis_client PRIVATE miniredis_warnings)
 
 add_executable(MiniRedisClient src/client_main.cpp)
 target_link_libraries(MiniRedisClient PRIVATE miniredis_client miniredis_warnings)
@@ -169,7 +186,7 @@ if(MINIREDIS_BUILD_SERVER)
     add_library(miniredis_http STATIC src/server/HttpServer.cpp)
     target_link_libraries(
         miniredis_http
-        PUBLIC miniredis_service miniredis_security
+        PUBLIC miniredis_service miniredis_security miniredis_cluster
         PRIVATE miniredis_httplib miniredis_json miniredis_warnings
     )
     # Reported by GET /api/info.
@@ -381,6 +398,22 @@ endif()
 add_test(NAME Persistence COMMAND persistence_tests)
 list(APPEND MINIREDIS_TESTS Persistence)
 
+# Cluster: building blocks in-process, then real nodes as child processes
+# (membership, failure detection, replication, failover, sharding).
+add_executable(cluster_unit_tests tests/cluster/ClusterUnitTest.cpp)
+target_include_directories(cluster_unit_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+target_link_libraries(cluster_unit_tests PRIVATE miniredis_cluster miniredis_warnings)
+add_test(NAME ClusterUnit COMMAND cluster_unit_tests)
+list(APPEND MINIREDIS_TESTS ClusterUnit)
+add_executable(cluster_process_tests tests/cluster/ClusterProcessTest.cpp)
+target_include_directories(cluster_process_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+target_include_directories(cluster_process_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(cluster_process_tests PRIVATE miniredis_cluster miniredis_client miniredis_warnings)
+target_compile_definitions(cluster_process_tests PRIVATE MINIREDIS_TCP_SERVER_EXE="$<TARGET_FILE:MiniRedisTcpServer>")
+add_dependencies(cluster_process_tests MiniRedisTcpServer)
+add_test(NAME ClusterProcess COMMAND cluster_process_tests)
+list(APPEND MINIREDIS_TESTS ClusterProcess)
+
 # End-to-end scenarios: run the real MiniRedis executable with scripted input
 # and compare its stdout with an expected transcript (see RunScenario.cmake).
 set(MINIREDIS_E2E_SCENARIOS
@@ -434,3 +467,7 @@ set_tests_properties(
     StorageEngine Parser CommandProcessor CLI Stress Concurrency ${MINIREDIS_TESTS}
     PROPERTIES TIMEOUT 60
 )
+# Set after the line above, which would otherwise override it: the cluster
+# process tests start, crash and restart dozens of server processes and take
+# one to two minutes (longer under sanitizers).
+set_tests_properties(ClusterProcess PROPERTIES TIMEOUT 600)

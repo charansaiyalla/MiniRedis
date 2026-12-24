@@ -347,7 +347,7 @@ void StorageEngine::evictUntil(Done done, IsWritten isWritten)
             pos = candidate;
             continue;
         }
-        if (journal_) {
+        if (journaling()) {
             record({Mutation::Kind::Delete, **candidate, {}, 0, std::nullopt});
         }
         eraseEntry(entryIn(data_, *candidate));
@@ -459,6 +459,7 @@ StorageEngine::Map::iterator StorageEngine::writeValue(const std::string& key, c
 void StorageEngine::set(const std::string& key, const std::string& value)
 {
     const std::lock_guard lock(mutex_);
+    checkWriteGuard(); // the commit point: before anything changes
     const JournalScope journal(*this);
     requireValidKey(key);
     const TimePoint current = now();
@@ -476,6 +477,7 @@ void StorageEngine::set(const std::string& key, const std::string& value)
 void StorageEngine::set(const std::string& key, const std::string& value, std::chrono::milliseconds ttl)
 {
     const std::lock_guard lock(mutex_);
+    checkWriteGuard(); // the commit point: before anything changes
     const JournalScope journal(*this);
     requireValidKey(key);
     requireValidTtl(ttl);
@@ -508,6 +510,7 @@ void StorageEngine::set(const std::string& key, const std::string& value, std::c
 void StorageEngine::setMany(const std::vector<std::pair<std::string, std::string>>& pairs)
 {
     const std::lock_guard lock(mutex_);
+    checkWriteGuard(); // the commit point: before anything changes
     const JournalScope journal(*this);
     // Validate everything first, so a bad key never leaves a partial write.
     for (const auto& pair : pairs) {
@@ -587,6 +590,7 @@ std::vector<std::optional<std::string>> StorageEngine::getMany(const std::vector
 IncrementResult StorageEngine::incrementBy(const std::string& key, std::int64_t delta)
 {
     const std::lock_guard lock(mutex_);
+    checkWriteGuard(); // the commit point: before anything changes
     const JournalScope journal(*this);
     requireValidKey(key);
     const TimePoint current = now();
@@ -635,6 +639,7 @@ IncrementResult StorageEngine::incrementBy(const std::string& key, std::int64_t 
 bool StorageEngine::remove(const std::string& key)
 {
     const std::lock_guard lock(mutex_);
+    checkWriteGuard(); // the commit point: before anything changes
     const JournalScope journal(*this);
     requireValidKey(key);
     const TimePoint current = now();
@@ -643,7 +648,7 @@ bool StorageEngine::remove(const std::string& key)
     if (it == data_.end()) {
         return false;
     }
-    if (journal_) {
+    if (journaling()) {
         record({Mutation::Kind::Delete, key, {}, 0, std::nullopt});
     }
     eraseEntry(it);
@@ -670,6 +675,7 @@ std::optional<std::uint64_t> StorageEngine::version(const std::string& key) cons
 bool StorageEngine::expire(const std::string& key, std::chrono::milliseconds ttl)
 {
     const std::lock_guard lock(mutex_);
+    checkWriteGuard(); // the commit point: before anything changes
     const JournalScope journal(*this);
     requireValidKey(key);
     requireValidTtl(ttl);
@@ -684,7 +690,7 @@ bool StorageEngine::expire(const std::string& key, std::chrono::milliseconds ttl
     const auto isWritten = [&key](const std::string& candidate) { return candidate == key; };
     makeRoom(entryBytes(key.size(), it->second.value.size(), true), entryBytes(*it), current, isWritten);
     setExpiry(it, current + ttl);
-    if (journal_) {
+    if (journaling()) {
         record({Mutation::Kind::Expire, key, {}, 0, ttl});
     }
     trimToLimit(current, isWritten);
@@ -710,6 +716,7 @@ TtlInfo StorageEngine::ttl(const std::string& key) const
 bool StorageEngine::persist(const std::string& key)
 {
     const std::lock_guard lock(mutex_);
+    checkWriteGuard(); // the commit point: before anything changes
     const JournalScope journal(*this);
     requireValidKey(key);
     const TimePoint current = now();
@@ -719,7 +726,7 @@ bool StorageEngine::persist(const std::string& key)
         return false;
     }
     clearExpiry(it);
-    if (journal_) {
+    if (journaling()) {
         record({Mutation::Kind::Persist, key, {}, 0, std::nullopt});
     }
     return true;
@@ -740,8 +747,9 @@ std::size_t StorageEngine::size() const
 void StorageEngine::clear()
 {
     const std::lock_guard lock(mutex_);
+    checkWriteGuard(); // the commit point: before anything changes
     const JournalScope journal(*this);
-    if (journal_) {
+    if (journaling()) {
         record({Mutation::Kind::Clear, {}, {}, 0, std::nullopt});
     }
     // lastVersion_ is deliberately kept, so versions are never reused.
@@ -907,7 +915,7 @@ void StorageEngine::record(Mutation mutation) const
 
 void StorageEngine::recordSet(Map::iterator it, TimePoint current) const
 {
-    if (!journal_) {
+    if (!journaling()) {
         return;
     }
     std::optional<std::chrono::milliseconds> ttl;
@@ -924,6 +932,8 @@ void StorageEngine::flushJournal() const noexcept
     if (journalBuffer_.empty()) {
         return;
     }
+    // Persistence first, then the observer (replication): the group is
+    // durable-or-failed before anyone else sees it.
     try {
         if (journal_) {
             journal_(journalBuffer_);
@@ -932,6 +942,13 @@ void StorageEngine::flushJournal() const noexcept
         // The journal reports its own failures; the engine's data is
         // already changed and stays consistent.
     }
+    try {
+        if (observer_) {
+            observer_(journalBuffer_);
+        }
+    } catch (...) {
+        // Same: the observer reports its own failures.
+    }
     journalBuffer_.clear();
 }
 
@@ -939,6 +956,29 @@ void StorageEngine::setJournal(Journal journal)
 {
     const std::lock_guard lock(mutex_);
     journal_ = std::move(journal);
+    journalBuffer_.clear();
+}
+
+void StorageEngine::setWriteGuard(WriteGuard guard)
+{
+    const std::lock_guard lock(mutex_);
+    writeGuard_ = std::move(guard);
+}
+
+void StorageEngine::checkWriteGuard() const
+{
+    if (!writeGuard_) {
+        return;
+    }
+    if (auto refused = writeGuard_()) {
+        throw WriteRefusedError(*refused);
+    }
+}
+
+void StorageEngine::setObserver(Journal observer)
+{
+    const std::lock_guard lock(mutex_);
+    observer_ = std::move(observer);
     journalBuffer_.clear();
 }
 
@@ -970,7 +1010,73 @@ StorageEngine::Snapshot StorageEngine::snapshot(const std::function<void()>& ato
 bool StorageEngine::applyMutation(const Mutation& mutation)
 {
     const std::lock_guard lock(mutex_);
+    return applyLocked(mutation, now());
+}
+
+std::size_t StorageEngine::applyGroup(const std::vector<Mutation>& group, Ownership ownership)
+{
+    for (const Mutation& mutation : group) {
+        if (mutation.kind == Mutation::Kind::Set) {
+            requireValidKey(mutation.key); // before anything changes
+        }
+    }
+    const std::lock_guard lock(mutex_);
+    if (ownership == Ownership::Required) {
+        checkWriteGuard();
+    }
+    const JournalScope journal(*this);
     const TimePoint current = now();
+    std::size_t changed = 0;
+    for (const Mutation& mutation : group) {
+        if (applyLocked(mutation, current)) {
+            ++changed;
+        }
+        if (journaling()) {
+            // Recorded as given (a Set keeps its version and its expiry), so
+            // this node's own log and its observers reproduce it exactly.
+            record(mutation);
+        }
+    }
+    return changed;
+}
+
+void StorageEngine::replaceAll(const std::vector<SnapshotEntry>& entries, std::uint64_t lastVersion)
+{
+    for (const SnapshotEntry& entry : entries) {
+        requireValidKey(entry.key);
+    }
+    const std::lock_guard lock(mutex_);
+    const JournalScope journal(*this);
+    const TimePoint current = now();
+    const Mutation clearAll{Mutation::Kind::Clear, {}, {}, 0, std::nullopt};
+    (void)applyLocked(clearAll, current);
+    if (journaling()) {
+        record(clearAll);
+    }
+    // Journaled in groups of at most about 64 MiB, so a large data set does
+    // not become one append-only-file record larger than recovery accepts
+    // (1 GiB). Readers still see all old or all new data (the lock is held
+    // throughout); a crash in the middle leaves a partial copy on disk, and
+    // the replica, which then has no synchronised position, syncs again.
+    constexpr std::size_t kJournalGroupBytes = 64 * 1024 * 1024;
+    std::size_t groupBytes = 0;
+    for (const SnapshotEntry& entry : entries) {
+        Mutation set{Mutation::Kind::Set, entry.key, entry.value, entry.version, entry.ttl};
+        (void)applyLocked(set, current);
+        if (journaling()) {
+            groupBytes += entry.key.size() + entry.value.size() + 32;
+            record(std::move(set));
+            if (groupBytes >= kJournalGroupBytes) {
+                flushJournal();
+                groupBytes = 0;
+            }
+        }
+    }
+    lastVersion_ = std::max(lastVersion_, lastVersion);
+}
+
+bool StorageEngine::applyLocked(const Mutation& mutation, TimePoint current)
+{
     const bool expiredAlready = mutation.ttl && *mutation.ttl <= std::chrono::milliseconds::zero();
     switch (mutation.kind) {
     case Mutation::Kind::Set: {

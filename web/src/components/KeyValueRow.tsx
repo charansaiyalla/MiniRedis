@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 import { describeError, type KeyEntry } from '../api/client.ts';
 import { formatBytes, formatTtl } from '../lib/format.ts';
@@ -16,6 +16,11 @@ export function KeyValueRow({ entry, loadFull, onDelete, showActions }: KeyValue
   const [full, setFull] = useState<string | undefined>(undefined);
   const [error, setError] = useState<string | undefined>(undefined);
   const [busy, setBusy] = useState(false);
+  // A value loaded with "Show all" belongs to the value it was loaded for:
+  // when a later poll shows the key changed, it is dropped.
+  useEffect(() => {
+    setFull(undefined);
+  }, [entry.value, entry.valueBytes]);
   const value = full ?? entry.value;
 
   async function expand() {

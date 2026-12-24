@@ -48,6 +48,11 @@ inline constexpr std::size_t kMaxRespHeaderBytes = 32;
 // Appends the RESP encoding of reply to out. Line breaks in simple strings
 // and errors (which RESP cannot carry) are replaced by spaces; error text is
 // prefixed with the generic error code "ERR ".
+// True if an error message starts with one of the codes sent as is (NOAUTH,
+// WRONGPASS, NOPERM and the cluster codes CROSSSLOT, TRYAGAIN, CLUSTERDOWN,
+// READONLY, NOREPLICAS, STALEMAP, REPLICALAG, MOVED); every other error is
+// sent with the code ERR.
+[[nodiscard]] bool hasErrorCode(std::string_view message) noexcept;
 void appendRespReply(std::string& out, const miniredis::processor::Reply& reply);
 [[nodiscard]] std::string encodeRespReply(const miniredis::processor::Reply& reply);
 
@@ -106,7 +111,14 @@ private:
     std::size_t bulkRemaining_ = 0;
     std::size_t requestBytes_ = 0;        // wire bytes of the request so far
     std::deque<std::vector<std::string>> complete_;
-    std::size_t completeBytes_ = 0;       // payload bytes held in complete_
+    // Memory held by decoded requests, for backpressure: payload bytes plus
+    // a fixed cost per request and per argument (the containers themselves),
+    // so a stream of tiny requests (*1\r\n$0\r\n\r\n) cannot queue without
+    // bound. completeBytes_ covers complete_, partialBytes_ arguments_.
+    static constexpr std::size_t kRequestOverhead = 64;
+    static constexpr std::size_t kArgumentOverhead = 32;
+    std::size_t completeBytes_ = 0;
+    std::size_t partialBytes_ = 0;
     std::string error_;
 };
 

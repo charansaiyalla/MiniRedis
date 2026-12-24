@@ -4,13 +4,16 @@
 // shared by all tests, like several browser tabs sharing one server; each
 // test starts with CLEAR.
 
+#include "cluster/ClusterNode.hpp"
 #include "server/HttpServer.hpp"
 #include "server/MiniRedisService.hpp"
 #include "server/ServerConfig.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -542,6 +545,89 @@ void serverInfo()
     CHECK(reply.body["components"].is_array());
 }
 
+// This server runs without a cluster: GET /api/cluster says so, and the
+// CLUSTER command answers like a standalone Redis.
+void clusterDisabled()
+{
+    const auto reply = get("/api/cluster");
+    CHECK(reply.status == 200);
+    CHECK((reply.body == json{{"enabled", false}}));
+    const auto info = command("CLUSTER INFO");
+    CHECK(textField(info.body, "status") == "success");
+    CHECK(textField(info.body, "output").find("cluster_enabled:0") != std::string::npos);
+}
+
+// A one-node cluster behind its own HttpServer: /api/cluster reports the
+// real node, CLUSTER SETUP over /api/command assigns every slot to it, and
+// writes still work through the routing layer.
+void singleNodeCluster()
+{
+    const auto directory = std::filesystem::temp_directory_path() / "miniredis_http_cluster_test";
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
+
+    miniredis::cluster::ClusterConfig settings;
+    settings.enabled = true;
+    settings.name = "http-test";
+    settings.port = 0; // any free port
+    settings.secret = "http-test-secret-0123456789";
+    settings.dataDirectory = directory;
+    settings.heartbeatInterval = std::chrono::milliseconds{200};
+
+    miniredis::server::ServerConfig config;
+    config.host = "127.0.0.1";
+    config.port = 0;
+    config.rateLimitPerSecond = 0;
+
+    miniredis::server::MiniRedisService service;
+    {
+        miniredis::cluster::ClusterNode node(settings, service, false);
+        node.start();
+        miniredis::server::HttpServer server(service, config);
+        server.setCluster(&node);
+        const int port = server.bind();
+        CHECK(port > 0);
+        std::thread thread([&server] { server.listen(); });
+        server.waitUntilReady();
+
+        httplib::Client http("127.0.0.1", port);
+        http.set_read_timeout(10);
+        const auto ask = [&http](const std::string& line) {
+            return toReply(http.Post("/api/command", json{{"command", line}}.dump(), "application/json"));
+        };
+
+        auto reply = toReply(http.Get("/api/cluster"));
+        CHECK(reply.status == 200);
+        CHECK(reply.body["enabled"] == true);
+        CHECK(reply.body["name"] == "http-test");
+        CHECK(reply.body["self"] == node.id());
+        CHECK(reply.body["members"].size() == 1);
+        CHECK(reply.body["members"][0]["self"] == true);
+        CHECK(reply.body["replication"]["role"] == "primary");
+        CHECK(reply.body["shards"]["version"] == 0);
+        CHECK(reply.body["shards"]["slotCount"] == 16384);
+        CHECK(reply.body["migrations"].is_array());
+        CHECK(reply.body["counters"].is_object());
+
+        const auto setup = ask("CLUSTER SETUP");
+        CHECK(textField(setup.body, "status") == "success");
+        CHECK(textField(setup.body, "output").find("16384 slots") != std::string::npos);
+        reply = toReply(http.Get("/api/cluster"));
+        CHECK(reply.body["shards"]["version"] == 1);
+        CHECK(reply.body["shards"]["slotsAssigned"] == 16384);
+        CHECK(reply.body["shards"]["ranges"].size() == 1);
+
+        CHECK(textField(ask("SET user:1 Alice").body, "output") == "OK");
+        CHECK(textField(ask("GET user:1").body, "output") == "Alice");
+        CHECK(textField(ask("CLUSTER KEYSLOT user:1").body, "status") == "success");
+
+        server.stop();
+        thread.join();
+        node.stop();
+    }
+    std::filesystem::remove_all(directory, ignored);
+}
+
 } // namespace
 
 int main()
@@ -584,6 +670,8 @@ int main()
         {"metrics endpoints", metricsEndpoints},
         {"key pages", keyPages},
         {"server info", serverInfo},
+        {"cluster endpoint without a cluster", clusterDisabled},
+        {"single-node cluster over HTTP", singleNodeCluster},
     };
 
     std::size_t failedTests = 0;

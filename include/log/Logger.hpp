@@ -83,6 +83,11 @@ public:
 
     void write(Level level, std::string_view component, std::string_view message);
 
+    // Writes `text` to standard output in one piece and flushes it, under
+    // the same mutex as the records, so a record written by another thread
+    // never lands in the middle of it (start-up and shutdown messages).
+    void print(std::string_view text);
+
     // Records written since start-up, per level (for health and tests).
     [[nodiscard]] std::size_t count(Level level) const noexcept;
 
@@ -157,6 +162,12 @@ inline void error(std::string_view component, std::string_view message, const st
 inline void fatal(std::string_view component, std::string_view message)
 {
     logger().write(Level::Fatal, component, message);
+}
+
+// Standard output, never interleaved with log records (Logger::print).
+inline void print(std::string_view text)
+{
+    logger().print(text);
 }
 
 } // namespace miniredis::log

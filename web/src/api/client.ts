@@ -13,6 +13,8 @@
 // The fetch function is injectable so the client can be tested without a
 // browser or a server (see client.test.ts).
 
+import { type ClusterResponse, parseClusterResponse } from './cluster.ts';
+
 export type CommandResponse =
   | { status: 'success'; output: string }
   | { status: 'error'; error: string }
@@ -181,6 +183,7 @@ export interface ApiClient {
   stats(): Promise<StatsResponse>;
   metrics(): Promise<MetricsResponse>;
   info(): Promise<InfoResponse>;
+  cluster(): Promise<ClusterResponse>;
   session(): Promise<Session>;
   login(username: string, password: string): Promise<Session>;
   logout(): Promise<void>;
@@ -190,11 +193,24 @@ export interface ApiClient {
   deleteUser(username: string): Promise<void>;
   // Called with every 401 (the session ended): the app shows the login.
   onUnauthorized(listener: () => void): () => void;
+  // Called when a request found that the session changed under this page
+  // (another tab logged in again): the app asks who is logged in now.
+  onSessionChanged(listener: () => void): () => void;
 }
 
 export type FetchFunction = (input: string, init?: RequestInit) => Promise<Response>;
 
 export const DEFAULT_TIMEOUT_MS = 10_000;
+// CLUSTER PROMOTE, MIGRATE, REBALANCE and SETUP block on the server while
+// voters are asked, leases run out and data is copied: they get longer, so
+// the page does not report a failure the server is still completing.
+export const CLUSTER_ADMIN_TIMEOUT_MS = 120_000;
+
+export function commandTimeoutMs(commandLine: string, base: number = DEFAULT_TIMEOUT_MS): number {
+  const words = commandLine.trim().split(/\s+/).map((word) => word.toUpperCase());
+  const blocking = words[0] === 'CLUSTER' && ['PROMOTE', 'MIGRATE', 'REBALANCE', 'SETUP'].includes(words[1] ?? '');
+  return blocking ? Math.max(base, CLUSTER_ADMIN_TIMEOUT_MS) : base;
+}
 
 export function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, '');
@@ -484,55 +500,88 @@ export function createApiClient(
   // In memory only; see the comment at the top of this file.
   let csrfToken = '';
   const unauthorizedListeners = new Set<() => void>();
+  const sessionChangedListeners = new Set<() => void>();
 
   function remember(body: unknown) {
     if (isObject(body) && typeof body.csrfToken === 'string') csrfToken = body.csrfToken;
   }
 
-  async function request(path: string, init: RequestInit = {}): Promise<unknown> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+  async function request(path: string, init: RequestInit = {}, limitMs: number = timeoutMs): Promise<unknown> {
     const method = (init.method ?? 'GET').toUpperCase();
+    const first = await send(path, init, method, limitMs);
+    // A stale CSRF token (another tab logged in again and replaced the
+    // session cookie): fetch the current session's token, tell the app the
+    // session changed, and retry once.
+    if (first.retryWithNewToken) {
+      const session = await send('/api/session', {}, 'GET', timeoutMs);
+      if (!(session.body instanceof ApiError)) {
+        remember(session.body);
+        for (const listener of sessionChangedListeners) listener();
+        const second = await send(path, init, method, limitMs);
+        if (second.body instanceof ApiError) throw second.body;
+        return second.body;
+      }
+    }
+    if (first.body instanceof ApiError) throw first.body;
+    return first.body;
+  }
+
+  async function send(
+    path: string,
+    init: RequestInit,
+    method: string,
+    limitMs: number,
+  ): Promise<{ body: unknown; retryWithNewToken: boolean }> {
+    const controller = new AbortController();
+    // Covers the whole exchange, body included: a response that stalls
+    // after its headers cannot hang the page's polling.
+    const timer = setTimeout(() => controller.abort(), limitMs);
     const headers = new Headers(init.headers);
     if (method !== 'GET' && csrfToken !== '') headers.set('X-CSRF-Token', csrfToken);
-    let response: Response;
+    const timedOut = () => new ApiError('timeout', `The MiniRedis server did not answer within ${limitMs / 1000} s.`);
     try {
-      response = await fetchImpl(`${root}${path}`, {
-        ...init,
-        headers,
-        credentials: 'include',
-        signal: controller.signal,
-      });
-    } catch (cause) {
-      if (controller.signal.aborted) {
-        throw new ApiError('timeout', `The MiniRedis server did not answer within ${timeoutMs / 1000} s.`);
+      let response: Response;
+      try {
+        response = await fetchImpl(`${root}${path}`, {
+          ...init,
+          headers,
+          credentials: 'include',
+          signal: controller.signal,
+        });
+      } catch (cause) {
+        if (controller.signal.aborted) throw timedOut();
+        const detail = cause instanceof Error ? ` (${cause.message})` : '';
+        throw new ApiError('network', `Could not reach the MiniRedis server at ${root}${detail}.`);
       }
-      const detail = cause instanceof Error ? ` (${cause.message})` : '';
-      throw new ApiError('network', `Could not reach the MiniRedis server at ${root}${detail}.`);
+
+      let body: unknown;
+      try {
+        body = await response.json();
+      } catch {
+        if (controller.signal.aborted) throw timedOut();
+        throw new ApiError(
+          'invalid-response',
+          `Unexpected response from ${root}${path} (HTTP ${response.status}, not JSON).`,
+          response.status,
+        );
+      }
+      if (!response.ok) {
+        // The server explains rejected requests as {"status":"error","error":"..."}.
+        const message = isObject(body) && typeof body.error === 'string' ? body.error : `HTTP ${response.status}`;
+        if (response.status === 401 && path !== '/api/login') {
+          csrfToken = '';
+          for (const listener of unauthorizedListeners) listener();
+        }
+        const staleToken = response.status === 403 && method !== 'GET' && /CSRF/i.test(message);
+        return { body: new ApiError('http', message, response.status), retryWithNewToken: staleToken };
+      }
+      return { body, retryWithNewToken: false };
+    } catch (error) {
+      if (error instanceof ApiError) return { body: error, retryWithNewToken: false };
+      throw error;
     } finally {
       clearTimeout(timer);
     }
-
-    let body: unknown;
-    try {
-      body = await response.json();
-    } catch {
-      throw new ApiError(
-        'invalid-response',
-        `Unexpected response from ${root}${path} (HTTP ${response.status}, not JSON).`,
-        response.status,
-      );
-    }
-    if (!response.ok) {
-      // The server explains rejected requests as {"status":"error","error":"..."}.
-      const message = isObject(body) && typeof body.error === 'string' ? body.error : `HTTP ${response.status}`;
-      if (response.status === 401 && path !== '/api/login') {
-        csrfToken = '';
-        for (const listener of unauthorizedListeners) listener();
-      }
-      throw new ApiError('http', message, response.status);
-    }
-    return body;
   }
 
   function invalid(path: string): ApiError {
@@ -560,11 +609,18 @@ export function createApiClient(
       return health;
     },
 
-    command: (commandLine) => parsed('/api/command', parseCommandResponse, json('POST', { command: commandLine })),
+    command: async (commandLine) => {
+      const result = parseCommandResponse(
+        await request('/api/command', json('POST', { command: commandLine }), commandTimeoutMs(commandLine, timeoutMs)),
+      );
+      if (result === undefined) throw invalid('/api/command');
+      return result;
+    },
     keys: (query) => parsed(keysPath(query), parseKeysResponse),
     stats: () => parsed('/api/stats', parseStatsResponse),
     metrics: () => parsed('/api/metrics', parseMetricsResponse),
     info: () => parsed('/api/info', parseInfoResponse),
+    cluster: () => parsed('/api/cluster', parseClusterResponse),
 
     async session() {
       const body = await request('/api/session');
@@ -617,6 +673,13 @@ export function createApiClient(
       unauthorizedListeners.add(listener);
       return () => {
         unauthorizedListeners.delete(listener);
+      };
+    },
+
+    onSessionChanged(listener) {
+      sessionChangedListeners.add(listener);
+      return () => {
+        sessionChangedListeners.delete(listener);
       };
     },
   };

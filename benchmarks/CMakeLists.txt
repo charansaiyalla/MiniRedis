@@ -68,3 +68,14 @@ add_executable(
     MetricsBenchmark.cpp
 )
 target_link_libraries(miniredis_metrics_bench PRIVATE miniredis_service miniredis_warnings)
+
+# Cluster: single node vs one-node cluster vs three shards vs a replicated
+# primary, replication lag, initial synchronisation and slot migration, all
+# with real MiniRedisTcpServer processes (docs/benchmark_results/cluster.md).
+add_executable(
+    miniredis_cluster_bench
+    ClusterBenchmark.cpp
+)
+target_link_libraries(miniredis_cluster_bench PRIVATE miniredis_client miniredis_warnings)
+target_include_directories(miniredis_cluster_bench PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+target_compile_definitions(miniredis_cluster_bench PRIVATE MINIREDIS_BENCH_BUILD_TYPE="$<CONFIG>")

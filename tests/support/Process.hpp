@@ -6,6 +6,8 @@
 //   ChildProcess server(path, {}, {{"MINIREDIS_TCP_PORT", "0"}}, logFile);
 //   server.interrupt();          // Ctrl+Break (Windows) / SIGTERM (POSIX)
 //   server.kill();               // TerminateProcess / SIGKILL: a crash
+//   server.suspend();            // every thread frozen (a stalled VM)
+//   server.resume();
 //   auto code = server.wait(10s);
 //
 // Standard output and standard error go to `outputFile`, so a test can read
@@ -13,6 +15,7 @@
 // kills a child that is still running and waits for it: no test leaves a
 // process behind.
 
+#include <bit>
 #include <chrono>
 #include <fstream>
 #include <optional>
@@ -119,6 +122,12 @@ public:
         process_ = info.hProcess;
         pid_ = info.dwProcessId;
 #else
+        // Truncated here, before the child exists (as CreateFile does on
+        // Windows): truncating in the child would race with a caller that
+        // reads the file at once and still finds an earlier run's output.
+        if (const int fresh = open(outputFile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644); fresh >= 0) {
+            close(fresh);
+        }
         pid_ = fork();
         if (pid_ < 0) {
             throw std::runtime_error("fork failed");
@@ -127,7 +136,7 @@ public:
             for (const auto& [name, value] : environment) {
                 setenv(name.c_str(), value.c_str(), 1);
             }
-            const int fd = open(outputFile.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+            const int fd = open(outputFile.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
             if (fd >= 0) {
                 dup2(fd, 1);
                 dup2(fd, 2);
@@ -224,7 +233,33 @@ public:
 
     [[nodiscard]] bool running() { return !wait(std::chrono::milliseconds(0)); }
 
+    // Freezes every thread of the child at once, as a stalled virtual
+    // machine or a debugger would, and lets it continue. False if the
+    // platform refuses.
+    bool suspend() { return pause(true); }
+    bool resume() { return pause(false); }
+
 private:
+    bool pause(bool stop)
+    {
+#ifdef _WIN32
+        // NtSuspendProcess / NtResumeProcess: all threads in one call (the
+        // documented SuspendThread would need a thread snapshot).
+        using Call = LONG(NTAPI*)(HANDLE);
+        const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (ntdll == nullptr || process_ == nullptr) {
+            return false;
+        }
+        const FARPROC address = GetProcAddress(ntdll, stop ? "NtSuspendProcess" : "NtResumeProcess");
+        if (address == nullptr) {
+            return false;
+        }
+        return std::bit_cast<Call>(address)(process_) >= 0;
+#else
+        return ::kill(pid_, stop ? SIGSTOP : SIGCONT) == 0;
+#endif
+    }
+
 #ifdef _WIN32
     static std::string quote(const std::string& text)
     {
@@ -265,22 +300,47 @@ inline std::string waitForOutput(const std::string& path, const std::string& mar
 }
 
 // The number after `prefix` + "host:" in `text`, e.g. the port in
-// "listening on 127.0.0.1:50123"; 0 if absent.
+// "listening on 127.0.0.1:50123"; 0 if absent or not cleanly formed. The
+// host and port must be on the prefix's own line, the port must be 1-65535
+// and end the line or be followed by a space, ')' or ',', so a line that
+// something else was written into is refused instead of misread.
 inline unsigned portAfter(const std::string& text, const std::string& prefix)
 {
     const std::size_t at = text.find(prefix);
     if (at == std::string::npos) {
         return 0;
     }
-    const std::size_t colon = text.find(':', at + prefix.size());
-    if (colon == std::string::npos) {
+    std::size_t i = at + prefix.size();
+    while (i < text.size() && text[i] != ':') {
+        if (text[i] == ' ' || text[i] == '\r' || text[i] == '\n') {
+            return 0; // no "host:" on this line
+        }
+        ++i;
+    }
+    if (i == at + prefix.size() || i >= text.size()) {
         return 0;
     }
     unsigned port = 0;
-    for (std::size_t i = colon + 1; i < text.size() && text[i] >= '0' && text[i] <= '9'; ++i) {
+    std::size_t digits = 0;
+    for (++i; i < text.size() && text[i] >= '0' && text[i] <= '9' && digits < 6; ++i, ++digits) {
         port = port * 10 + static_cast<unsigned>(text[i] - '0');
     }
+    const bool cleanEnd = i == text.size() || text[i] == ' ' || text[i] == ')' || text[i] == ',' ||
+                          text[i] == '\r' || text[i] == '\n';
+    if (digits == 0 || digits > 5 || port == 0 || port > 65535 || !cleanEnd) {
+        return 0;
+    }
     return port;
+}
+
+// This process's id, to keep the scratch files of runs that overlap apart.
+inline unsigned long currentProcessId()
+{
+#ifdef _WIN32
+    return GetCurrentProcessId(); // a DWORD, which is unsigned long
+#else
+    return static_cast<unsigned long>(getpid());
+#endif
 }
 
 } // namespace miniredis::testing

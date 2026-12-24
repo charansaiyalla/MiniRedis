@@ -156,6 +156,14 @@ public:
     // IoError if the snapshot could not be written (the AOF is kept).
     void snapshotNow();
 
+    // Makes every write journaled so far durable now, whatever the fsync
+    // policy: waits until the writer thread has written and synced it.
+    // Returns nullopt once it is, or the reason it cannot be (persistence
+    // failed or is closing). A shard migration's target calls it before it
+    // confirms the copy, so the source never deletes keys the target holds
+    // only in memory.
+    [[nodiscard]] std::optional<std::string> syncAll();
+
     // Final snapshot (if configured and healthy), flush, sync, close; stops
     // journaling. Idempotent; the destructor calls it.
     void stop();
@@ -203,6 +211,7 @@ private:
     std::optional<std::int64_t> lastSyncUnixMs_;
     bool failed_ = false;
     std::string failure_;
+    bool forceSync_ = false; // syncAll() asks the writer for a sync now
     bool stopping_ = false;
     bool started_ = false;
     bool stopped_ = false;

@@ -249,7 +249,8 @@ std::string formatRecord(Level level, std::string_view component, std::string_vi
     const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(sinceEpoch);
     const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(sinceEpoch - seconds).count();
     const std::tm utc = utcTime(std::chrono::system_clock::to_time_t(std::chrono::system_clock::time_point(seconds)));
-    std::array<char, 32> stamp{};
+    // Sized for any int values (GCC checks the worst case), not just real dates.
+    std::array<char, 96> stamp{};
     std::snprintf(stamp.data(), stamp.size(), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ", utc.tm_year + 1900,
                   utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min, utc.tm_sec, static_cast<int>(millis));
     std::string line;
@@ -342,15 +343,25 @@ void Logger::writeOutputs(const std::string& line)
     if (file_) {
         problem = file_->write(line);
     }
-    // Standard error also takes the records the file could not.
+    // Standard error also takes the records the file could not. Each
+    // record goes out in one write, so it stays whole even next to output
+    // that does not go through this class.
     if (console_ || (file_ && !problem.empty()) || !file_) {
-        std::cerr << line << '\n';
+        std::string text = line + '\n';
         if (!problem.empty()) {
-            std::cerr << formatRecord(Level::Error, "log", problem) << '\n';
+            text += formatRecord(Level::Error, "log", problem) + '\n';
             counts_[static_cast<int>(Level::Error)].fetch_add(1, std::memory_order_relaxed);
         }
-        std::cerr << std::flush;
+        std::cerr.write(text.data(), static_cast<std::streamsize>(text.size()));
+        std::cerr.flush();
     }
+}
+
+void Logger::print(std::string_view text)
+{
+    const std::lock_guard lock(mutex_);
+    std::cout.write(text.data(), static_cast<std::streamsize>(text.size()));
+    std::cout.flush();
 }
 
 void Logger::write(Level level, std::string_view component, std::string_view message)

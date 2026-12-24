@@ -17,6 +17,10 @@ describe('autocomplete', () => {
       ['PERSIST', 'PING'],
     );
     assert.deepEqual(completions(''), []);
+    assert.deepEqual(
+      completions('cl').map((command) => command.name),
+      ['CLEAR', 'CLUSTER'],
+    );
     assert.deepEqual(completions('GET'), []); // complete already
     assert.deepEqual(completions('SET a'), []); // past the first word
     assert.deepEqual(completions('xyz'), []);
@@ -30,7 +34,7 @@ describe('autocomplete', () => {
 
   it('lists every command once', () => {
     assert.equal(new Set(COMMANDS.map((command) => command.name)).size, COMMANDS.length);
-    assert.equal(COMMANDS.length, 21);
+    assert.equal(COMMANDS.length, 22);
   });
 });
 

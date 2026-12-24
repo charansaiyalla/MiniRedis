@@ -26,9 +26,22 @@ export function displayText(entry: ConsoleEntry): string {
   return entry.kind === 'error' || entry.kind === 'connection' ? `Error: ${entry.text}` : entry.text;
 }
 
-// Commands that may change the stored data. After one of them succeeds the
-// dashboard and key browser reload from the server.
-const WRITE_COMMANDS = new Set(['SET', 'MSET', 'INCR', 'DECR', 'DELETE', 'CLEAR', 'FLUSHDB', 'EXPIRE', 'PERSIST']);
+// Commands that may change the stored data or the cluster. After one of them
+// succeeds the dashboard, key browser and cluster page reload from the
+// server (CLUSTER covers MIGRATE, SETUP, PROMOTE and the other admin
+// subcommands; reloading after a read-only CLUSTER INFO costs one request).
+const WRITE_COMMANDS = new Set([
+  'SET',
+  'MSET',
+  'INCR',
+  'DECR',
+  'DELETE',
+  'CLEAR',
+  'FLUSHDB',
+  'EXPIRE',
+  'PERSIST',
+  'CLUSTER',
+]);
 
 export function isWriteCommand(commandLine: string): boolean {
   const name = commandLine.trimStart().split(/\s/, 1)[0] ?? '';

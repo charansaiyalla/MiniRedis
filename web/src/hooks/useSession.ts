@@ -45,6 +45,19 @@ export function useSession(client: ApiClient): SessionState {
     refresh();
   }, [refresh]);
 
+  // A failed session request is retried while the page stays open: one
+  // failure (a rate limit, a timeout) must not leave the page waiting for
+  // a reload.
+  useEffect(() => {
+    if (status !== 'unreachable') return undefined;
+    const timer = setTimeout(refresh, 3000);
+    return () => clearTimeout(timer);
+  }, [status, error, refresh]);
+
+  // Another tab logged in again (the client noticed a replaced session):
+  // show who is logged in now.
+  useEffect(() => client.onSessionChanged(refresh), [client, refresh]);
+
   // A 401 from any request: the session expired or was ended elsewhere.
   useEffect(
     () =>

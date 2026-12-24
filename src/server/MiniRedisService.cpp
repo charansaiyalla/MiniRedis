@@ -26,8 +26,8 @@ namespace {
 // Runs in the member initialiser list, so recovery completes before the
 // expiry worker (the next member) starts.
 std::unique_ptr<miniredis::persistence::PersistenceManager> openPersistence(
-    miniredis::storage::StorageEngine& storage, miniredis::processor::CommandProcessor& processor,
-    std::optional<std::size_t> maxMemoryBytes, const miniredis::persistence::PersistenceConfig& config)
+    miniredis::storage::StorageEngine& storage, std::optional<std::size_t> maxMemoryBytes,
+    const miniredis::persistence::PersistenceConfig& config)
 {
     if (!config.enabled) {
         storage.setMaxMemory(maxMemoryBytes);
@@ -36,7 +36,6 @@ std::unique_ptr<miniredis::persistence::PersistenceManager> openPersistence(
     auto manager = std::make_unique<miniredis::persistence::PersistenceManager>(config);
     (void)manager->recover(storage, maxMemoryBytes);
     manager->start(storage);
-    processor.setWriteGate(manager.get());
     return manager;
 }
 
@@ -47,10 +46,62 @@ std::unique_ptr<miniredis::persistence::PersistenceManager> openPersistence(
 // is valid when used.
 MiniRedisService::MiniRedisService(std::optional<std::size_t> maxMemoryBytes,
                                    const miniredis::persistence::PersistenceConfig& persistence)
-    : processor_(storage_), persistence_(openPersistence(storage_, processor_, maxMemoryBytes, persistence)),
-      expiry_(storage_)
+    : processor_(storage_), persistence_(openPersistence(storage_, maxMemoryBytes, persistence)), expiry_(storage_)
 {
+    if (persistence_) {
+        addWriteGate(persistence_.get());
+    }
     registerMetrics();
+}
+
+std::optional<std::string> MiniRedisService::GateChain::beforeWrite()
+{
+    for (auto* gate : gates) {
+        if (auto refused = gate->beforeWrite()) {
+            return refused;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> MiniRedisService::GateChain::afterWrite()
+{
+    // Every gate runs (persistence must finish its own bookkeeping even if
+    // replication then reports a problem); the first problem is reported.
+    std::optional<std::string> problem;
+    for (auto* gate : gates) {
+        if (auto failed = gate->afterWrite(); failed && !problem) {
+            problem = std::move(failed);
+        }
+    }
+    return problem;
+}
+
+void MiniRedisService::addWriteGate(miniredis::processor::WriteGate* gate)
+{
+    if (gate == nullptr) {
+        return;
+    }
+    gates_.gates.push_back(gate);
+    processor_.setWriteGate(&gates_);
+}
+
+void MiniRedisService::removeWriteGate(miniredis::processor::WriteGate* gate)
+{
+    std::erase(gates_.gates, gate);
+    processor_.setWriteGate(gates_.gates.empty() ? nullptr : &gates_);
+}
+
+void MiniRedisService::snapshotNow()
+{
+    if (persistence_) {
+        persistence_->snapshotNow();
+    }
+}
+
+std::optional<std::string> MiniRedisService::syncPersistence()
+{
+    return persistence_ ? persistence_->syncAll() : std::nullopt;
 }
 
 void MiniRedisService::registerMetrics()
@@ -180,11 +231,27 @@ CommandResult MiniRedisService::execute(const std::string& commandLine)
         return {CommandStatus::ERROR, error->message};
     }
     const Command& command = std::get<Command>(parsed);
-    CommandResult result = processor_.execute(command);
+    ReplyResult reply = run(command);
     if (timed) {
-        recordCommand(command.type, result.status == CommandStatus::ERROR, std::chrono::steady_clock::now() - start);
+        recordCommand(command.type, reply.status == CommandStatus::ERROR, std::chrono::steady_clock::now() - start);
     }
-    return result;
+    return {reply.status, miniredis::processor::renderReply(std::move(reply.reply))};
+}
+
+ReplyResult MiniRedisService::run(const Command& command)
+{
+    std::shared_ptr<void> hold;
+    if (CommandRouter* router = router_.load()) {
+        if (auto routed = router->route(command, hold)) {
+            return std::move(*routed);
+        }
+    }
+    return processor_.executeReply(command); // `hold` is released after this
+}
+
+ReplyResult MiniRedisService::executeLocal(const Command& command)
+{
+    return processor_.executeReply(command);
 }
 
 ReplyResult MiniRedisService::executeArguments(std::vector<std::string> arguments)
@@ -199,7 +266,7 @@ ReplyResult MiniRedisService::executeArguments(std::vector<std::string> argument
         return {CommandStatus::ERROR, miniredis::processor::Reply::error(error->message)};
     }
     const Command& command = std::get<Command>(parsed);
-    ReplyResult result = processor_.executeReply(command);
+    ReplyResult result = run(command);
     if (timed) {
         recordCommand(command.type, result.status == CommandStatus::ERROR, std::chrono::steady_clock::now() - start);
     }

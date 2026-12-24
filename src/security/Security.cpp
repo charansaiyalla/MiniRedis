@@ -124,8 +124,29 @@ Access commandAccess(miniredis::parser::CommandType type) noexcept
     case T::QUIT:
     case T::EXIT:
         return Access::Public;
+    case T::CLUSTER:
+        return Access::Read; // the subcommand decides; see requestAccess
     }
     return Access::Denied;
+}
+
+Access requestAccess(miniredis::parser::CommandType type, std::string_view subcommand) noexcept
+{
+    if (type != miniredis::parser::CommandType::CLUSTER) {
+        return commandAccess(type);
+    }
+    // Inspecting the cluster needs a login; changing it needs an admin.
+    static constexpr std::string_view kReadOnly[] = {"INFO",    "NODES",      "HEALTH",      "SHARDS", "ROUTING",
+                                                     "KEYSLOT", "MIGRATIONS", "REPLICATION", "HELP",   "MYID"};
+    for (const std::string_view name : kReadOnly) {
+        if (name.size() == subcommand.size() &&
+            std::equal(name.begin(), name.end(), subcommand.begin(), [](char a, char b) {
+                return a == std::toupper(static_cast<unsigned char>(b));
+            })) {
+            return Access::Read;
+        }
+    }
+    return Access::Admin;
 }
 
 bool allows(Role role, Access access) noexcept
@@ -189,6 +210,21 @@ std::string randomToken(std::size_t bytes)
     sodium_bin2hex(hex.data(), hex.size(), reinterpret_cast<const unsigned char*>(raw.data()), raw.size());
     hex.pop_back(); // the terminating NUL
     sodium_memzero(raw.data(), raw.size());
+    return hex;
+}
+
+std::string hmacSha256Hex(std::string_view key, std::string_view message)
+{
+    initialiseCrypto();
+    crypto_auth_hmacsha256_state state;
+    unsigned char mac[crypto_auth_hmacsha256_BYTES];
+    crypto_auth_hmacsha256_init(&state, reinterpret_cast<const unsigned char*>(key.data()), key.size());
+    crypto_auth_hmacsha256_update(&state, reinterpret_cast<const unsigned char*>(message.data()), message.size());
+    crypto_auth_hmacsha256_final(&state, mac);
+    sodium_memzero(&state, sizeof state);
+    std::string hex(sizeof mac * 2 + 1, '\0');
+    sodium_bin2hex(hex.data(), hex.size(), mac, sizeof mac);
+    hex.pop_back();
     return hex;
 }
 
@@ -529,11 +565,12 @@ void SessionStore::remove(const std::string& token)
     sessions_.erase(key);
 }
 
-void SessionStore::removeUser(const std::string& user)
+void SessionStore::removeUser(const std::string& user, const std::string& keepToken)
 {
+    const std::string keep = keepToken.empty() ? std::string() : keyOf(keepToken);
     const std::lock_guard lock(mutex_);
     for (auto it = sessions_.begin(); it != sessions_.end();) {
-        it = it->second.user == user ? sessions_.erase(it) : std::next(it);
+        it = it->second.user == user && it->first != keep ? sessions_.erase(it) : std::next(it);
     }
 }
 
@@ -603,12 +640,15 @@ LoginResult Security::login(const std::string& user, std::string_view password, 
                                                 "' from " + miniredis::log::printable(client));
         return result;
     }
+    // Counted as a failure before the (slow) password check and cleared if
+    // it succeeds: concurrent attempts cannot all pass the check above
+    // before any of them is counted.
+    throttle_.failure(userKey, now);
+    throttle_.failure(clientKey, now);
     const std::optional<User> found = users_->find(user);
     const bool valid = verifyPassword(found ? found->passwordHash : dummyHash_, password) && found.has_value();
     if (!valid) {
         loginsFailed_.fetch_add(1, std::memory_order_relaxed);
-        throttle_.failure(userKey, now);
-        throttle_.failure(clientKey, now);
         result.error = "invalid username-password pair";
         miniredis::log::warning("security", "Failed login for user '" + miniredis::log::printable(user) + "' from " +
                                                 miniredis::log::printable(client));
@@ -739,15 +779,21 @@ std::optional<Reply> guardRequest(Security* security, ClientSession& session, co
             return Reply::error((result.throttled ? "" : "WRONGPASS ") + result.error);
         }
         session.user = result.identity->user;
+        const auto stored = security->users().find(*session.user);
+        session.passwordHash = stored ? stored->passwordHash : std::string();
         return Reply::simple("OK");
     }
 
-    // The user may have been removed (or changed role) since AUTH.
+    // The user may have been removed (or changed role, or had the password
+    // changed) since AUTH.
     std::optional<Identity> who;
     if (session.user) {
         who = security->identity(*session.user);
-        if (!who) {
+        const auto user = who ? security->users().find(*session.user) : std::nullopt;
+        if (!who || !user || user->passwordHash != session.passwordHash) {
+            who.reset();
             session.user.reset();
+            session.passwordHash.clear();
         }
     }
 
@@ -764,7 +810,7 @@ std::optional<Reply> guardRequest(Security* security, ClientSession& session, co
 
     const miniredis::parser::CommandInfo* info = miniredis::parser::findCommand(arguments.front());
     const Access access = securityCommand ? (command == "PASSWD" ? Access::Read : Access::Admin)
-                          : info != nullptr ? commandAccess(info->type)
+                          : info != nullptr ? requestAccess(info->type, arguments.size() > 1 ? arguments[1] : "")
                                             : Access::Read; // unknown: let the parser report it
     if (access == Access::Public) {
         return std::nullopt;
@@ -783,6 +829,11 @@ std::optional<Reply> guardRequest(Security* security, ClientSession& session, co
         try {
             if (arguments.size() == 2) {
                 security->users().setPassword(who->user, arguments[1]);
+                // Other logins of this user end; this connection stays.
+                security->sessions().removeUser(who->user);
+                if (const auto user = security->users().find(who->user)) {
+                    session.passwordHash = user->passwordHash;
+                }
                 miniredis::log::info("security", "'" + who->user + "' changed their password");
                 return Reply::simple("OK");
             }
@@ -792,6 +843,11 @@ std::optional<Reply> guardRequest(Security* security, ClientSession& session, co
                 }
                 security->users().setPassword(arguments[1], arguments[2]);
                 security->sessions().removeUser(arguments[1]);
+                if (arguments[1] == who->user) {
+                    if (const auto user = security->users().find(who->user)) {
+                        session.passwordHash = user->passwordHash; // this connection stays logged in
+                    }
+                }
                 miniredis::log::info("security", "'" + who->user + "' changed the password of '" +
                                                      miniredis::log::printable(arguments[1]) + "'");
                 return Reply::simple("OK");

@@ -632,6 +632,7 @@ Optional; off unless `MINIREDIS_PERSISTENCE=on`. Full design: [persistence.md](p
 ### Engine and processor hooks
 
 - `StorageEngine::setJournal(Journal)`: called once per write operation, under the engine lock, with the group of `Mutation`s it made: `Set`, `Delete`, `Clear`, `Expire` or `Persist`.
+- `StorageEngine::setWriteGuard(WriteGuard)`: the write **commit point**. Every client write (`set`, `setMany`, `incrementBy`, `remove`, `expire`, `persist`, `clear`, and `applyGroup(group, Ownership::Required)`) calls the guard under the engine lock before it changes anything; a returned reason throws `WriteRefusedError` and nothing changes. The cluster installs a guard that refuses writes without a valid write lease ([replication.md](replication.md#write-leases)). Replication, full synchronisation, recovery (`replaceAll`, `applyMutation`), slot clean-up (`applyGroup` with the default `Ownership::Bypass`) and expiry are not client writes and skip it.
 - `StorageEngine::snapshot(atomically)`: copies every live entry, least recently used first, under the lock. It runs `atomically` at the same instant.
 - `applyMutation` and `restoreLastVersion`: used by recovery.
 - `CommandInfo::writes`: marks the nine write commands.
@@ -644,3 +645,43 @@ Optional; off unless `MINIREDIS_PERSISTENCE=on`. Full design: [persistence.md](p
 | `MiniRedisTcpServer` | `src/tcp_server_main.cpp` | Service + TCP server; `MINIREDIS_TCP_*`, `MINIREDIS_MAX_MEMORY` and the persistence variables; stops on SIGINT/SIGTERM |
 | `MiniRedisClient` | `src/client_main.cpp` | `MiniRedisClient [--line] [host] [port]`; RESP by default (6381), `--line` for the line protocol (6380); prompt only when stdin is a terminal; `Error: ` prefix for errors; exits after QUIT/EXIT or `BYE` (status 0), on end of input (0) or on a connection error (1) |
 | `MiniRedisServer` | `src/server_main.cpp` | HTTP server and, unless disabled, a line-protocol and a RESP server on the same `MiniRedisService` |
+
+## Cluster
+
+`miniredis_cluster` (`include/cluster/`, `src/cluster/`), used only by the two servers when `MINIREDIS_CLUSTER=on`. Behaviour and commands: [cluster.md](cluster.md), [replication.md](replication.md), [sharding.md](sharding.md); structure, threads and locks: [architecture.md](architecture.md#i-cluster).
+
+### ClusterNode (`include/cluster/ClusterNode.hpp`)
+
+```cpp
+class ClusterNode final : public server::CommandRouter, public processor::WriteGate {
+public:
+    ClusterNode(ClusterConfig config, server::MiniRedisService& service, bool persistence);
+    void start();              // binds the bus, starts threads, installs router and write gate
+    void stop();               // announces leaving, joins threads; idempotent
+    void markCleanShutdown();  // after the final persistence snapshot
+    void setClientAddress(std::string host, std::uint16_t respPort, std::uint16_t tcpPort, std::uint16_t httpPort);
+    const NodeId& id() const noexcept;
+    std::uint16_t busPort() const;
+    ClusterStatus status() const;                                  // GET /api/cluster, the GUI
+    processor::Reply clusterCommand(const std::vector<std::string>& arguments);
+    server::HealthMonitor::Probe healthProbe();                   // component "cluster"
+    std::vector<metrics::Registration> registerMetrics(metrics::MetricsRegistry& registry);
+    std::optional<processor::ReplyResult> route(const parser::Command&, std::shared_ptr<void>& hold) override;
+    std::optional<std::string> beforeWrite() override;
+    std::optional<std::string> afterWrite() override;
+};
+```
+
+- The constructor opens the cluster directory and throws `ClusterError` for another cluster's directory, a node id that differs from the stored one, or a damaged file.
+- `route` returns `std::nullopt` to run a command locally (keeping `hold`, a shared lock on the write barrier, alive until it finishes) or the reply to send instead: a `CLUSTER` answer, the owner's reply to a forwarded command, or an error code.
+- `status()` returns plain structs (`MemberStatus`, `ReplicationStatus`, `ReplicaLink`, `MigrationStatus`, `ClusterCounters`) with no secrets.
+
+### Building blocks
+
+| Header | Main types and functions |
+|---|---|
+| `ClusterTypes.hpp` | `NodeId` (40 hex digits; `generateNodeId`, `isValidNodeId`, `shortId`), `NodeState` with `canTransition(from, to)`, `Role`, `ReplicaReads`, `Endpoint` and `parseEndpoint`, `ClusterConfig` and its validation, `NodeInfo` (`decodeNodeInfo`), bus `Message` and `parseMessage` (`kProtocolVersion` 1, field and size limits), `handshakeProof` (HMAC-SHA-256 binding the side, cluster name, both node ids and both nonces), `kMaxMembers` (64) |
+| `ShardMap.hpp` | `crc16`, `hashTag`, `keySlot(key)` (CRC16/XMODEM of the key or its `{hash tag}`, mod 16384), `SlotRange`, `parseSlotRange(s)`, `slotRangesText`, `ShardMap` (`owner(slot)`, `assign`, `unassign`, `ranges`, `slotsOwnedBy`, `version`, `hash()`, `encode`/`decode`) |
+| `Membership.hpp` | `Membership(self, clusterName, failureTimeout)`: `heard(info, now)` adds or refreshes a member (refused for this node's own id, another cluster's name, or a full table), `failed`, `left`, and `tick(now)`, which turns silence into Unhealthy and Unreachable and returns the transitions |
+| `ReplicationLog.hpp` | `ReplicationLog`: `activate(replId, offset)`, appends from the engine's observer, `position()` (offset, first offset, backlog size), `read(replId, after, maxBytes, wait)`, a long-poll that answers `fullSyncNeeded` when the history differs or was trimmed, `close()` |
+| `NodeStore.hpp` | `NodeStore`: `loadState`/`saveState` (`PersistedNodeState`: identity, epoch, role, primary, `KnownPeer`s, replication id and offset, clean-shutdown mark), `loadMap`/`saveMap`, `loadMigration`/`saveMigration`/`removeMigration`; each file is written to a temporary file, synced and renamed. `ClusterError` for damaged or foreign files |

@@ -149,6 +149,39 @@ Only with persistence on ([persistence.md](persistence.md)):
 | `miniredis_last_snapshot_timestamp_seconds` | gauge | Unix time of the last snapshot; 0 if none |
 | `miniredis_recovered_keys` | gauge | Keys loaded at start-up |
 
+### Cluster
+
+Only with clustering on ([cluster.md](cluster.md)). Labels take a few fixed values only. No node ids, addresses or key names appear as labels, so the number of series does not grow with the cluster or the data.
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `miniredis_cluster_nodes{state}` | gauge | Other known nodes by state (`healthy`, `unhealthy`, `unreachable`, …) as this node sees them |
+| `miniredis_cluster_epoch` | gauge | This node's configuration epoch |
+| `miniredis_cluster_fenced` | gauge | 1 while this primary refuses writes |
+| `miniredis_cluster_is_primary` | gauge | 1 on a primary, 0 on a replica |
+| `miniredis_cluster_shard_map_version` | gauge | Version of the shard map in use |
+| `miniredis_cluster_slots_owned` | gauge | Hash slots this node owns |
+| `miniredis_cluster_forwarded_total` | counter | Commands forwarded to the owner of their slot |
+| `miniredis_cluster_forward_failures_total` | counter | Forwarded commands whose owner could not be reached or did not answer |
+| `miniredis_cluster_routing_errors_total{reason}` | counter | Commands refused by routing: `crossslot`, `stale_map`, `other` |
+| `miniredis_cluster_heartbeats_total{outcome}` | counter | Heartbeat exchanges: `ok`, `failed` |
+| `miniredis_cluster_bus_auth_failures_total` | counter | Bus connections that failed the handshake |
+| `miniredis_cluster_bus_protocol_errors_total` | counter | Malformed bus messages |
+| `miniredis_replication_offset` | gauge | Last offset written (primary) or applied (replica) |
+| `miniredis_replication_lag_records` | gauge | A replica's distance from its primary |
+| `miniredis_replication_connected_replicas` | gauge | Replicas streaming from this primary |
+| `miniredis_replication_backlog_bytes` | gauge | Replication history kept in memory |
+| `miniredis_replication_syncs_total{kind}` | counter | Synchronisations: `full`, `partial` |
+| `miniredis_replication_promotions_total` | counter | Promotions of this node (failovers) |
+| `miniredis_replication_demotions_total` | counter | Times this node stepped down to replica |
+| `miniredis_replication_ack_timeouts_total` | counter | Writes not acknowledged by `min_replicas` replicas in time |
+| `miniredis_migrations_total{outcome}` | counter | Slot migrations: `done`, `failed` |
+| `miniredis_migration_keys_total` | counter | Keys copied by slot migrations |
+| `miniredis_promotion_votes_total{outcome}` | counter | Promotion votes this node answered as a voter: `granted` or `refused` ([replication.md](replication.md#coordinated-promotion)) |
+| `miniredis_write_lease_losses_total` | counter | Times a voter told this primary that a newer epoch of its group was promised to another node |
+
+All values are atomics or are read under the cluster node's own lock when scraped.
+
 ## 3. Latency histograms and percentiles
 
 A histogram counts each duration into one of **22 buckets** with upper bounds 1, 2.5 and 5 per decade from 1 µs to 10 s (1 µs, 2.5 µs, 5 µs, 10 µs, … 5 s, 10 s), plus a last bucket for anything longer. It also keeps the exact count, sum, minimum and maximum. Durations are recorded in nanoseconds. In the Prometheus output they are in seconds, as Prometheus expects.

@@ -16,6 +16,8 @@ interface SettingsProps {
   paused: boolean;
   onIntervalChange: (ms: number) => void;
   onPausedChange: (paused: boolean) => void;
+  // Asks the server who is logged in (after changing one's own role).
+  onSessionChanged: () => void;
 }
 
 const ROLES: Role[] = ['readonly', 'readwrite', 'admin'];
@@ -23,7 +25,8 @@ const ROLES: Role[] = ['readonly', 'readwrite', 'admin'];
 type Message = { tone: 'error' | 'info'; text: string } | undefined;
 
 export function Settings(props: SettingsProps) {
-  const { client, connected, authEnabled, username, isAdmin, intervalMs, paused, onIntervalChange, onPausedChange } = props;
+  const { client, connected, authEnabled, username, isAdmin, intervalMs, paused, onIntervalChange, onPausedChange, onSessionChanged } =
+    props;
 
   return (
     <div className="page">
@@ -66,7 +69,9 @@ export function Settings(props: SettingsProps) {
       )}
 
       {authEnabled && username !== null && <PasswordForm client={client} username={username} />}
-      {authEnabled && isAdmin && connected && <UserManagement client={client} self={username} />}
+      {authEnabled && isAdmin && connected && (
+        <UserManagement client={client} self={username} onSessionChanged={onSessionChanged} />
+      )}
     </div>
   );
 }
@@ -136,7 +141,15 @@ function PasswordForm({ client, username }: { client: ApiClient; username: strin
   );
 }
 
-function UserManagement({ client, self }: { client: ApiClient; self: string | null }) {
+function UserManagement({
+  client,
+  self,
+  onSessionChanged,
+}: {
+  client: ApiClient;
+  self: string | null;
+  onSessionChanged: () => void;
+}) {
   const fetchUsers = useCallback(() => client.users(), [client]);
   const [version, setVersion] = useState(0);
   const users = usePolling(fetchUsers, { enabled: true, version });
@@ -145,21 +158,26 @@ function UserManagement({ client, self }: { client: ApiClient; self: string | nu
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<Role>('readonly');
 
-  async function act(action: () => Promise<void>, done: string) {
+  // True if the action succeeded.
+  async function act(action: () => Promise<void>, done: string): Promise<boolean> {
     try {
       await action();
       setMessage({ tone: 'info', text: done });
       setVersion((value) => value + 1);
+      return true;
     } catch (cause) {
       setMessage({ tone: 'error', text: describeError(cause) });
+      return false;
     }
   }
 
   async function add(event: FormEvent) {
     event.preventDefault();
-    await act(() => client.addUser(name.trim(), password, role), `Added ${name.trim()}.`);
-    setName('');
-    setPassword('');
+    // The form keeps what was typed if the server refuses it.
+    if (await act(() => client.addUser(name.trim(), password, role), `Added ${name.trim()}.`)) {
+      setName('');
+      setPassword('');
+    }
   }
 
   function remove(user: UserEntry) {
@@ -199,7 +217,10 @@ function UserManagement({ client, self }: { client: ApiClient; self: string | nu
                       void act(
                         () => client.updateUser(user.username, { role: next }),
                         `${user.username} is now ${ROLE_LABELS[next]}.`,
-                      );
+                      ).then((changed) => {
+                        // A changed own role changes what this page may show.
+                        if (changed && user.username === self) onSessionChanged();
+                      });
                     }}
                   >
                     {ROLES.map((option) => (

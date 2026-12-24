@@ -70,30 +70,56 @@ bool injectedFailure(std::size_t size)
     return false;
 }
 
-const std::array<std::uint32_t, 256>& crcTable()
+// Tables for "slicing-by-8": t[0] is the classic byte table; t[k][i] is the
+// CRC of byte i followed by k zero bytes, so eight input bytes are folded
+// in with eight lookups instead of eight dependent steps. It matters for
+// large values in cluster mode, where every write is also checksummed for
+// the replication log (docs/benchmark_results/cluster.md).
+using CrcTables = std::array<std::array<std::uint32_t, 256>, 8>;
+
+const CrcTables& crcTables()
 {
-    static const std::array<std::uint32_t, 256> table = [] {
-        std::array<std::uint32_t, 256> t{};
+    static const CrcTables tables = [] {
+        CrcTables t{};
         for (std::uint32_t i = 0; i < 256; ++i) {
             std::uint32_t c = i;
             for (int bit = 0; bit < 8; ++bit) {
                 c = (c & 1U) != 0 ? 0xEDB88320U ^ (c >> 1) : c >> 1;
             }
-            t[i] = c;
+            t[0][i] = c;
+        }
+        for (std::uint32_t i = 0; i < 256; ++i) {
+            for (std::size_t k = 1; k < 8; ++k) {
+                t[k][i] = (t[k - 1][i] >> 8) ^ t[0][t[k - 1][i] & 0xFFU];
+            }
         }
         return t;
     }();
-    return table;
+    return tables;
 }
 
 } // namespace
 
 std::uint32_t crc32(std::string_view data, std::uint32_t previous) noexcept
 {
-    const auto& table = crcTable();
+    const auto& t = crcTables();
     std::uint32_t c = previous ^ 0xFFFFFFFFU;
-    for (const char ch : data) {
-        c = table[(c ^ static_cast<unsigned char>(ch)) & 0xFFU] ^ (c >> 8);
+    const auto* p = reinterpret_cast<const unsigned char*>(data.data());
+    std::size_t n = data.size();
+    const auto byte = [](std::uint32_t value, int index) { return (value >> (8 * index)) & 0xFFU; };
+    while (n >= 8) {
+        // Little-endian assembly from bytes: correct on any host byte order.
+        const std::uint32_t lo = c ^ (std::uint32_t{p[0]} | std::uint32_t{p[1]} << 8 | std::uint32_t{p[2]} << 16 |
+                                      std::uint32_t{p[3]} << 24);
+        const std::uint32_t hi =
+            std::uint32_t{p[4]} | std::uint32_t{p[5]} << 8 | std::uint32_t{p[6]} << 16 | std::uint32_t{p[7]} << 24;
+        c = t[7][byte(lo, 0)] ^ t[6][byte(lo, 1)] ^ t[5][byte(lo, 2)] ^ t[4][byte(lo, 3)] ^ t[3][byte(hi, 0)] ^
+            t[2][byte(hi, 1)] ^ t[1][byte(hi, 2)] ^ t[0][byte(hi, 3)];
+        p += 8;
+        n -= 8;
+    }
+    while (n-- > 0) {
+        c = t[0][(c ^ *p++) & 0xFFU] ^ (c >> 8);
     }
     return c ^ 0xFFFFFFFFU;
 }

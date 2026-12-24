@@ -6,7 +6,10 @@ import { describe, it } from 'node:test';
 
 import {
   ApiError,
+  CLUSTER_ADMIN_TIMEOUT_MS,
+  commandTimeoutMs,
   createApiClient,
+  DEFAULT_TIMEOUT_MS,
   isUnauthorized,
   keysPath,
   normalizeBaseUrl,
@@ -83,6 +86,31 @@ describe('command', () => {
   it('rejects a non-JSON response', async () => {
     const client = createApiClient('http://server', fakeFetch(502, '<html>Bad gateway</html>'));
     await assert.rejects(client.command('SIZE'), (error: unknown) => error instanceof ApiError && error.kind === 'invalid-response');
+  });
+});
+
+describe('timeouts', () => {
+  it('gives blocking cluster administration commands longer', () => {
+    assert.equal(commandTimeoutMs('CLUSTER PROMOTE FORCE'), CLUSTER_ADMIN_TIMEOUT_MS);
+    assert.equal(commandTimeoutMs('  cluster migrate 0-9 abc'), CLUSTER_ADMIN_TIMEOUT_MS);
+    assert.equal(commandTimeoutMs('CLUSTER REBALANCE'), CLUSTER_ADMIN_TIMEOUT_MS);
+    assert.equal(commandTimeoutMs('CLUSTER INFO'), DEFAULT_TIMEOUT_MS);
+    assert.equal(commandTimeoutMs('SET a 1'), DEFAULT_TIMEOUT_MS);
+  });
+
+  it('times out a response whose body never arrives', async () => {
+    const fetchImpl: FetchFunction = async (_url, init) => {
+      const signal = init?.signal;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"status":'));
+          signal?.addEventListener('abort', () => controller.error(new Error('aborted')));
+        },
+      });
+      return new Response(stream, { status: 200 });
+    };
+    const client = createApiClient('http://server', fetchImpl, 50);
+    await assert.rejects(client.stats(), (error: unknown) => error instanceof ApiError && error.kind === 'timeout');
   });
 });
 
@@ -265,6 +293,43 @@ describe('sessions and CSRF', () => {
     await client.command('PING');
     assert.equal(new Headers(calls[2]?.init?.headers).get('X-CSRF-Token'), null);
     stop();
+  });
+
+  it('recovers from a stale CSRF token once, and reports the changed session', async () => {
+    const calls: Call[] = [];
+    const answers: Array<[number, unknown]> = [
+      [200, { authEnabled: true, authenticated: true, username: 'ana', role: 'admin', csrfToken: 'old' }],
+      [403, { status: 'error', error: 'Missing or invalid CSRF token.' }],
+      [200, { authEnabled: true, authenticated: true, username: 'bob', role: 'readonly', csrfToken: 'new' }],
+      [200, { status: 'success', output: 'OK' }],
+    ];
+    const fetchImpl: FetchFunction = async (url, init) => {
+      calls.push({ url, init });
+      const [status, body] = answers.shift() ?? [500, {}];
+      return new Response(JSON.stringify(body), { status });
+    };
+    const client = createApiClient('http://server', fetchImpl);
+    let changed = 0;
+    client.onSessionChanged(() => {
+      changed += 1;
+    });
+    await client.session();
+    const result = await client.command('SET a 1');
+    assert.deepEqual(result, { status: 'success', output: 'OK' });
+    assert.equal(changed, 1);
+    assert.deepEqual(
+      calls.map((call) => call.url),
+      ['http://server/api/session', 'http://server/api/command', 'http://server/api/session', 'http://server/api/command'],
+    );
+    assert.equal(new Headers(calls[1]?.init?.headers).get('X-CSRF-Token'), 'old');
+    assert.equal(new Headers(calls[3]?.init?.headers).get('X-CSRF-Token'), 'new');
+  });
+
+  it('does not retry other 403 answers', async () => {
+    const calls: Call[] = [];
+    const client = createApiClient('http://server', fakeFetch(403, { status: 'error', error: 'Your role does not allow this.' }, calls));
+    await assert.rejects(client.command('SET a 1'), /does not allow/);
+    assert.equal(calls.length, 1);
   });
 
   it('does not treat a wrong password as an expired session', async () => {

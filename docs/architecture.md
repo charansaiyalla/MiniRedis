@@ -1,6 +1,6 @@
 # Architecture
 
-MiniRedis is organised as four layers plus a small `main` function that builds them and connects them. Each layer lives in its own namespace and directory, and depends only on the layer directly below it. The HTTP server (section F) and the TCP server with its thread pool (section G) are further front ends on top of the same layers.
+MiniRedis is organised as four layers plus a small `main` function that builds them and connects them. Each layer lives in its own namespace and directory, and depends only on the layer directly below it. The HTTP server (section F) and the TCP server with its thread pool (section G) are further front ends on top of the same layers. Persistence (section H) and the cluster (section I) attach to them through narrow interfaces.
 
 ## A. High-level architecture
 
@@ -53,7 +53,7 @@ The CLI is the only layer that talks to the outside world. It reads a line, asks
   - Command names are case-insensitive; arguments are kept byte for byte.
   - `SET` takes the rest of the line as its value, so values may contain spaces.
   - Argument counts are checked here, so the user gets a usage hint.
-  - All 21 commands are described once, in the command table: name, type, argument rule (none, one key, key + rest of line, key + one argument, one or more keys, key-value pairs), usage and summary. The processor and HELP/COMMANDS read the same table.
+  - All 22 commands are described once, in the command table: name, type, argument rule (none, one key, key + rest of line, key + one argument, one or more keys, key-value pairs), usage and summary. The processor and HELP/COMMANDS read the same table.
   - `SET key value EX seconds` is recognised only when the line ends with `EX <word>` after a value; the parser then produces four arguments (`key`, `value`, `"EX"`, `seconds`). The number itself is validated by the processor.
 
 ### 3. CommandProcessor (`include/processor/CommandProcessor.hpp`, `src/processor/CommandProcessor.cpp`)
@@ -99,7 +99,7 @@ The CLI is the only layer that talks to the outside world. It reads a line, asks
 1. **User enters a command.** For example, the user types `SET city Paris` and presses Enter. With redirected input, the next line of the file is used instead.
 2. **CLI reads input.** `CLI::run` has already printed `miniredis> ` and flushed it. `std::getline` returns the line. One trailing `\r` is removed, and if the line is empty or only whitespace, the loop just prompts again.
 3. **Parser interprets the input.**
-   - `Parser::parse` reads the first whitespace-delimited token (`SET`) and looks it up case-insensitively in the command table of 21 commands.
+   - `Parser::parse` reads the first whitespace-delimited token (`SET`) and looks it up case-insensitively in the command table of 22 commands.
    - For `SET`, the next token is the key (`city`). Everything after the single separator character that follows the key is the value (`Paris`).
    - The result is `Command{CommandType::SET, {"city", "Paris"}}`. If anything is wrong, the result is a `ParseError` instead; the CLI prints `Error: <message>` and goes back to step 2.
 4. **CommandProcessor executes the structured command.** `execute` validates the argument count and the key, then dispatches on `CommandType`.
@@ -321,6 +321,7 @@ Each process has its own database: the CLI, `MiniRedisTcpServer` and `MiniRedisS
 Persistence is optional (`MINIREDIS_PERSISTENCE=on`). It sits beside the four layers rather than between them, and connects through two narrow interfaces:
 
 - **`StorageEngine::setJournal`**: under its own lock, the engine reports each write operation's changes as one group of `Mutation`s. That includes evictions; expiries are not recorded, because stored expiry times are absolute. The `PersistenceManager` encodes the group into one checksummed AOF record.
+- **`StorageEngine::setWriteGuard`**: in a coordinated cluster, the cluster node installs a check that runs under the engine lock at the start of every client write, before anything changes. It is the write's commit point: a primary that lost its write lease refuses the write there, so a stalled request can never change data after ownership moved ([replication.md](replication.md#write-leases)).
 - **`processor::WriteGate`**: for the commands marked `writes` in the command table, the `CommandProcessor` calls `beforeWrite()` (refused after a disk failure) and `afterWrite()`. With `fsync always`, `afterWrite()` waits for the record's `fsync`; it reports an error if the write could not be persisted.
 
 ```mermaid
@@ -345,3 +346,46 @@ flowchart LR
 | Own line protocol, kept next to RESP | Simple to read, type and test; length prefixes make any payload safe | Requests are text: no binary keys or values |
 | RESP2 subset on a separate port, not detected | Binary-safe, typed, pipelined; the port says which protocol is spoken, so no input is ever misread | A second port to configure |
 | Typed `Reply` in the processor, rendered to text for the CLI | One implementation of every command for all front ends | The CLI text and RESP must be kept consistent; tests compare them |
+
+## I. Cluster
+
+Clustering is optional (`MINIREDIS_CLUSTER=on`, servers only). All of it is in the `miniredis_cluster` library (`include/cluster/`, `src/cluster/`, namespace `miniredis::cluster`). Like persistence, it attaches to the existing layers through three narrow interfaces instead of changing them, so with clustering off nothing in the command path changes:
+
+- **`server::CommandRouter`** (`MiniRedisService::setRouter`): called for every parsed command before it runs. The cluster answers `CLUSTER` subcommands itself, forwards a command whose keys belong to another node and returns that node's reply, refuses it (`CROSSSLOT`, `TRYAGAIN`, `READONLY`, `CLUSTERDOWN`, `REPLICALAG`), or lets it run locally.
+- **`processor::WriteGate`** (`MiniRedisService::addWriteGate`, chained after persistence): `beforeWrite` refuses writes while fenced or without enough replicas (`min_replicas`); `afterWrite` waits for replica acknowledgements.
+- **`StorageEngine::setObserver`**: like the persistence journal, the engine reports each write's mutations under its own lock. On a primary they are appended to the replication log, so the log has exactly the engine's order.
+
+```mermaid
+flowchart LR
+    Clients["TCP / RESP / HTTP clients"] --> Service["MiniRedisService"]
+    Service -- "route(command)" --> Node["ClusterNode"]
+    Service -- "beforeWrite / afterWrite" --> Node
+    Service --> Proc["CommandProcessor"] --> Engine["StorageEngine"]
+    Engine -- "observer(mutations)" --> Log["ReplicationLog"]
+    Node --- Log
+    Node --- Members["Membership"]
+    Node --- Map["ShardMap"]
+    Node --- Store["NodeStore<br/>(cluster dir)"]
+    Node -- "cluster bus (RESP framing, HMAC handshake)" --> Peers["other nodes"]
+```
+
+**Modules.**
+
+| Module | Responsibility | Depends on |
+|---|---|---|
+| `ClusterTypes` | Node ids, states and transition table, endpoints, configuration, bus message format and handshake proofs | `security` (HMAC) |
+| `ShardMap` | CRC16 slots, hash tags, slot ranges, the versioned map and its hash | nothing |
+| `Membership` | Members, heartbeat bookkeeping, suspicion-based states (with an injectable clock for tests) | `ClusterTypes` |
+| `ReplicationLog` | The ordered, byte-bounded, checksummed history, with a long-poll for replicas | `persistence` (record encoding, CRC-32) |
+| `NodeStore` | Atomic files for the node's id, epoch, role, known peers, shard map and migrations | `persistence` (file I/O) |
+| `ClusterNode` (+ `Replication.cpp`, `Sharding.cpp`) | Ties them together: the bus server and client pool, heartbeats, fencing, replication on both sides, routing, migration, `CLUSTER` commands, status for the API and metrics | all of the above, `net`, `client`, `server` (interfaces only), `storage` |
+
+The dependency direction stays one way: the cluster depends on the server's interfaces, the engine and the network code; none of them depends on the cluster. `HttpServer` takes an optional `ClusterNode*` only to serve `GET /api/cluster`.
+
+**Threads.** A cluster node adds: the bus's `TcpServer` (its own I/O thread, worker pool and connection limit, separate from the client servers); one thread per peer for heartbeats; a monitor thread (failure detection, fencing, map conflict review); on a replica, the replication thread; and at most one migration thread. All are owned by `ClusterNode` and joined in `stop()`.
+
+**Locking.** The order is fixed and documented at the top of `src/cluster/ClusterNodeImpl.hpp`: the write barrier, then `persistMutex_`, then `mutex_` (node metadata), then the smaller locks. No cluster lock is held during network I/O or an engine call, except the write barrier, which a write holds (shared) while it runs so that a migration can wait for writes already admitted.
+
+**Ownership and shutdown.** `tcp_server_main.cpp` and `server_main.cpp` construct the `ClusterNode` after the service and register it as router and write gate. On shutdown they stop the client servers first, then the cluster node, which announces that it is leaving, stops its threads and the bus, saves its state and unregisters itself from the service. Persistence then writes its final snapshot, and only after that does the node record a clean shutdown: a restart with that mark resumes replication from its offset (partial resync), one without it (a crash) does a full resync. The cluster's files are in their own directory (`<data_dir>/cluster`), written with the same temporary-file-and-rename pattern as snapshots.
+
+Details: [cluster.md](cluster.md), [replication.md](replication.md), [sharding.md](sharding.md).

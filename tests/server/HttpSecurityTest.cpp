@@ -133,6 +133,7 @@ void everythingButHealthNeedsALogin(const Fixture& fixture)
     CHECK(status(c->Get("/api/keys")) == 401);
     CHECK(status(c->Get("/api/stats")) == 401);
     CHECK(status(c->Get("/api/users")) == 401);
+    CHECK(status(c->Get("/api/cluster")) == 401);
     CHECK(status(c->Post("/api/command", R"({"command":"GET k"})", "application/json")) == 401);
     CHECK(status(c->Post("/api/command", R"({"command":"PING"})", "application/json")) == 401);
     CHECK(status(c->Post("/api/command", R"({"command":"NOSUCH"})", "application/json")) == 401);
@@ -207,14 +208,31 @@ void rolesLimitCommands(const Fixture& fixture)
     CHECK(status(reader.command("GET k")) == 200);
     CHECK(status(reader.command("SET k v")) == 403);
     CHECK(status(reader.command("  set k v")) == 403); // case and spaces do not slip through
+    // Every separator the parser accepts is a separator for the access
+    // check too (a vertical tab or form feed must not hide the command).
+    CHECK(status(reader.command("FLUSHDB\f")) == 403);
+    CHECK(status(reader.command("SET\vk v")) == 403);
+    CHECK(status(reader.command("CLUSTER\vSETUP")) == 403);
+    CHECK(status(reader.command("\fINCR n")) == 403);
     CHECK(status(reader.command("INCR n")) == 403);
     CHECK(status(reader.command("FLUSHDB")) == 403);
     CHECK(status(reader.http->Get("/api/users", reader.headers())) == 403);
+    // Cluster status is readable; cluster administration is for admins
+    // (the subcommand decides, however it is spelled).
+    CHECK(status(reader.http->Get("/api/cluster", reader.headers())) == 200);
+    CHECK(status(reader.command("CLUSTER INFO")) == 200);
+    CHECK(status(reader.command("cluster nodes")) == 200);
+    CHECK(status(reader.command("CLUSTER SETUP")) == 403);
+    CHECK(status(reader.command("cluster  promote force")) == 403);
+    CHECK(status(reader.command("CLUSTER MIGRATE 0-10 abc")) == 403);
+    CHECK(status(reader.command("CLUSTER FORGET abc")) == 403);
 
     Browser writer(fixture);
     CHECK(status(writer.login("writer", "writer-password")) == 200);
     CHECK(status(writer.command("SET k v")) == 200);
     CHECK(status(writer.command("CLEAR")) == 403);
+    CHECK(status(writer.command("CLUSTER UNFENCE")) == 403);
+    CHECK(status(writer.command("CLUSTER REBALANCE")) == 403);
     CHECK(status(writer.http->Post("/api/users", writer.headers(),
                                    R"({"username":"x","password":"x-password","role":"admin"})",
                                    "application/json")) == 403);
@@ -262,6 +280,44 @@ void userManagement(const Fixture& fixture)
     CHECK(status(admin.http->Delete("/api/users/temp", admin.headers())) == 400);
     // Writes to users need the CSRF token too.
     CHECK(status(admin.http->Delete("/api/users/reader", admin.headers(false))) == 403);
+}
+
+void passwordChangeEndsOtherSessions(const Fixture& fixture)
+{
+    Browser admin(fixture);
+    CHECK(status(admin.login("admin", kAdminPassword)) == 200);
+    CHECK(status(admin.http->Post("/api/users", admin.headers(),
+                                  R"({"username":"rotator","password":"rotator-password","role":"readwrite"})",
+                                  "application/json")) == 201);
+    Browser first(fixture);
+    Browser second(fixture);
+    CHECK(status(first.login("rotator", "rotator-password")) == 200);
+    CHECK(status(second.login("rotator", "rotator-password")) == 200);
+    // Changing one's own password keeps this session and ends the others.
+    CHECK(status(first.http->Put("/api/users/rotator", first.headers(), R"({"password":"rotator-password-2"})",
+                                 "application/json")) == 200);
+    CHECK(status(first.command("SET r 1")) == 200);
+    CHECK(status(second.command("SET r 2")) == 401);
+    // An administrator's reset ends every session of the user.
+    CHECK(status(admin.http->Put("/api/users/rotator", admin.headers(), R"({"password":"rotator-password-3"})",
+                                 "application/json")) == 200);
+    CHECK(status(first.command("SET r 3")) == 401);
+    CHECK(status(admin.http->Delete("/api/users/rotator", admin.headers())) == 200);
+}
+
+void dnsRebindingIsRefused(const Fixture& fixture)
+{
+    // The server listens on 127.0.0.1: requests addressed to another host
+    // name (a rebinding domain) are refused; loopback names are not.
+    auto http = fixture.client();
+    const auto foreign = http->Get("/api/health", httplib::Headers{{"Host", "attacker.example"}});
+    CHECK(status(foreign) == 421);
+    CHECK(status(http->Get("/api/health", httplib::Headers{{"Host", "attacker.example:" + std::to_string(fixture.port)}})) == 421);
+    CHECK(status(http->Get("/api/health", httplib::Headers{{"Host", "localhost:" + std::to_string(fixture.port)}})) == 200);
+    CHECK(status(http->Get("/api/health", httplib::Headers{{"Host", "127.0.0.1"}})) == 200);
+    CHECK(status(http->Get("/api/health", httplib::Headers{{"Host", "[::1]:" + std::to_string(fixture.port)}})) == 200);
+    // The host of an allowed origin (here http://gui.test) is accepted.
+    CHECK(status(http->Get("/api/health", httplib::Headers{{"Host", "gui.test"}})) == 200);
 }
 
 void logoutEndsTheSession(const Fixture& fixture)
@@ -403,6 +459,8 @@ int main()
         {"roles limit commands", [&] { rolesLimitCommands(fixture); }},
         {"user management", [&] { userManagement(fixture); }},
         {"logout ends the session", [&] { logoutEndsTheSession(fixture); }},
+        {"a password change ends other sessions", [&] { passwordChangeEndsOtherSessions(fixture); }},
+        {"DNS rebinding is refused", [&] { dnsRebindingIsRefused(fixture); }},
         {"foreign origins cannot write", [&] { foreignOriginsCannotWrite(fixture); }},
         {"hardening headers", [&] { hardeningHeaders(fixture); }},
         {"metrics need a login", [&] { metricsNeedALogin(fixture); }},

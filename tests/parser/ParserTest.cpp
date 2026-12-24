@@ -507,7 +507,7 @@ void commandTableIsConsistent()
     using miniredis::parser::commandTable;
     using miniredis::parser::findCommand;
     const auto table = commandTable();
-    CHECK(table.size() == 21);
+    CHECK(table.size() == 22);
     for (std::size_t i = 0; i < table.size(); ++i) {
         const auto& info = table[i];
         // Every row is reachable by name and by type, and its usage starts

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { apiClient } from './api/config.ts';
 import { CLIConsole } from './components/CLIConsole.tsx';
+import { Cluster } from './components/Cluster.tsx';
 import { Dashboard } from './components/Dashboard.tsx';
 import { Header } from './components/Header.tsx';
 import { KeyBrowser } from './components/KeyBrowser.tsx';
@@ -158,6 +159,17 @@ export default function App() {
               onRequestFailed={connection.checkNow}
             />
           )}
+          {section === 'cluster' && (
+            <Cluster
+              client={apiClient}
+              connected={ready}
+              intervalMs={intervalMs}
+              paused={paused}
+              isAdmin={isAdmin(role)}
+              onDataChanged={dataChanged}
+              onRequestFailed={connection.checkNow}
+            />
+          )}
           {section === 'info' && (
             <ServerInfo client={apiClient} connected={ready} paused={paused} onRequestFailed={connection.checkNow} />
           )}
@@ -172,6 +184,7 @@ export default function App() {
               paused={paused}
               onIntervalChange={changeInterval}
               onPausedChange={setPaused}
+              onSessionChanged={refreshSession}
             />
           )}
         </main>

@@ -6,7 +6,10 @@ This tree shows every file tracked in the repository, except the 28 end-to-end s
 MiniRedis/
 ├── CMakeLists.txt                  Build definition: libraries, apps, service, networking, server, tests, E2E scenarios
 ├── README.md                       Project entry point
-├── Dockerfile                      Container image for MiniRedisServer (Render)
+├── Dockerfile                      Container image: MiniRedisServer, MiniRedisTcpServer, MiniRedisClient
+├── deploy/
+│   ├── docker-compose.cluster.yml  Three-node cluster (plus an optional replica) on one Docker host
+│   └── .env.example                The two required secrets, empty (copy to deploy/.env, which Git ignores)
 ├── .dockerignore                   Keeps the Docker build context to the C++ sources
 ├── .gitignore                      Ignores build output, IDE files and binaries
 ├── cmake/
@@ -14,7 +17,7 @@ MiniRedis/
 ├── include/                        Public headers, one directory per module
 │   ├── cli/CLI.hpp
 │   ├── parser/Parser.hpp            CommandType, Command, ParseError, Parser
-│   ├── parser/CommandTable.hpp      The 21 commands: name, argument rule, usage, summary
+│   ├── parser/CommandTable.hpp      The 22 commands: name, argument rule, usage, summary
 │   ├── processor/CommandProcessor.hpp
 │   ├── storage/StorageEngine.hpp    Thread-safe engine: data, versions, TTL, memory limit, LRU
 │   ├── storage/ExpiryWorker.hpp     Background thread that removes expired keys
@@ -39,6 +42,13 @@ MiniRedis/
 │   │   ├── FileIo.hpp              Files with fsync, atomic replace, directory lock, CRC-32
 │   │   ├── Format.hpp              AOF record and snapshot encoding and validation
 │   │   └── PersistenceManager.hpp  Recovery, AOF writer, snapshots, write gate, status
+│   ├── cluster/
+│   │   ├── ClusterTypes.hpp        Node ids, states, endpoints, configuration, bus messages, handshake
+│   │   ├── ShardMap.hpp            Hash slots (CRC16, hash tags), slot ranges, versioned shard map
+│   │   ├── Membership.hpp          Members and suspicion-based failure detection
+│   │   ├── ReplicationLog.hpp      Ordered, bounded replication history with long-poll
+│   │   ├── NodeStore.hpp           The node's persistent cluster state (atomic files)
+│   │   └── ClusterNode.hpp         A cluster node: router and write gate for the service, CLUSTER commands, status
 │   └── server/
 │       ├── MiniRedisService.hpp    Front end to one engine for concurrent requests (no network code)
 │       ├── ServerConfig.hpp        Server settings from environment variables
@@ -62,6 +72,8 @@ MiniRedis/
 │   ├── metrics/Metrics.cpp
 │   ├── log/Logger.cpp
 │   ├── persistence/                FileIo, Format, PersistenceManager (.cpp)
+│   ├── cluster/                    ClusterTypes, ShardMap, Membership, ReplicationLog, NodeStore, ClusterNode (.cpp);
+│   │                               Replication.cpp and Sharding.cpp (parts of ClusterNode); ClusterNodeImpl.hpp (internals)
 │   ├── server/
 │   │   ├── MiniRedisService.cpp
 │   │   ├── ProcessMemory.cpp       OS process memory (Windows / Linux)
@@ -91,12 +103,16 @@ MiniRedis/
 │   ├── metrics/MetricsTest.cpp     Concurrency, percentiles, Prometheus format, service and TCP series
 │   ├── config/ConfigTest.cpp       File syntax, precedence, validation, --print-config, reload
 │   ├── persistence/PersistenceTest.cpp  Formats, recovery cases, disk-full injection, crash-restart of the executables
+│   ├── cluster/
+│   │   ├── ClusterUnitTest.cpp     Types, messages, slots, shard map, membership, replication log, node store
+│   │   └── ClusterProcessTest.cpp  Real multi-process clusters: membership, replication, failover, sharding, crashes
+│   ├── support/                    Test harness, child-process helper
 │   ├── stress/StressTest.cpp       Large and long workloads
 │   └── e2e/
 │       ├── RunScenario.cmake       Runs the real executable and compares output
 │       └── scenarios/              14 scenarios: <name>.in + <name>.expected
 ├── benchmarks/
-│   ├── CMakeLists.txt              The eight benchmark targets
+│   ├── CMakeLists.txt              The nine benchmark targets
 │   ├── Benchmark.cpp               Benchmark harness (not part of CTest)
 │   ├── ConcurrencyBenchmark.cpp    Lock cost and multithreaded throughput (not part of CTest)
 │   ├── ThreadPoolBenchmark.cpp     Thread pool overhead, scaling, queue pressure
@@ -104,7 +120,8 @@ MiniRedis/
 │   ├── RespBenchmark.cpp           RESP codec throughput; RESP versus line protocol over loopback
 │   ├── SoakBenchmark.cpp           Long mixed load: memory, latency and errors over time
 │   ├── PersistenceBenchmark.cpp    Cost of each AOF sync policy; snapshot and recovery time
-│   └── MetricsBenchmark.cpp        Cost of metrics: primitives, commands on versus off, scrapes
+│   ├── MetricsBenchmark.cpp        Cost of metrics: primitives, commands on versus off, scrapes
+│   └── ClusterBenchmark.cpp        Single node vs cluster vs shards vs replicas; replication, sync, migration
 ├── web/                            Web GUI: React + TypeScript + Vite (see docs/web_gui.md)
 │   ├── package.json, package-lock.json, tsconfig.json, vite.config.ts, index.html
 │   ├── .env.example                VITE_API_BASE_URL
@@ -121,7 +138,7 @@ MiniRedis/
 |---|---|
 | `include/` | Public interface of each module. Code includes headers relative to this directory, e.g. `#include "parser/Parser.hpp"`; the `miniredis_core` target exports it as a public include directory. |
 | `src/` | One `.cpp` per module, compiled into the static libraries `miniredis_core` (modules, expiry worker, thread pool), `miniredis_service` and `miniredis_net` (networking), plus one `*main.cpp` per executable. Module-internal helpers live in unnamed namespaces here, not in the headers. |
-| `include/<module>/`, `src/<module>/` | `cli` (interactive loop), `parser` (text → `Command`), `processor` (executes commands), `storage` (the key-value store), `concurrency` (thread pool), `net` (sockets, line protocol, TCP server and client), `server` (service layer and HTTP API for the web GUI). Each module uses the namespace `miniredis::<module>`. |
+| `include/<module>/`, `src/<module>/` | `cli` (interactive loop), `parser` (text → `Command`), `processor` (executes commands), `storage` (the key-value store), `concurrency` (thread pool), `net` (sockets, line protocol, TCP server and client), `server` (service layer and HTTP API for the web GUI), `cluster` (membership, replication, sharding), plus `client`, `config`, `security`, `metrics`, `log` and `persistence`. Each module uses the namespace `miniredis::<module>`. |
 | `cmake/` | CMake helpers. Currently only the pinned download of the HTTP server's header-only libraries, used when `MINIREDIS_BUILD_SERVER` is `ON`. |
 | `web/` | The web GUI, a separate Node.js project. It talks to `MiniRedisServer` only through the HTTP API. |
 | `tests/<module>/` | One standalone unit-test executable per module, registered with CTest. |
@@ -138,7 +155,8 @@ Several directories also contain an empty `.gitkeep` file: the four module direc
 | File | Purpose |
 |---|---|
 | `CMakeLists.txt` | Sets C++20; defines `miniredis_warnings` (shared warning flags), `miniredis_core`, `MiniRedis`, `miniredis_service`, `miniredis_net` (linked with `ws2_32` on Windows), `MiniRedisTcpServer`, `MiniRedisClient`, the test executables and the fourteen E2E tests; with `MINIREDIS_BUILD_SERVER=ON` also `miniredis_http`, `MiniRedisServer` and `http_api_tests`; adds `benchmarks/` when the benchmark option is enabled. |
-| `Dockerfile`, `.dockerignore` | Two-stage Ubuntu image that builds and tests `MiniRedisServer` and runs it as an unprivileged user ([deployment.md](deployment.md)). |
+| `Dockerfile`, `.dockerignore` | Two-stage Ubuntu image that builds and tests the servers and runs them as an unprivileged user ([deployment.md](deployment.md)). |
+| `deploy/` | Docker Compose file for a three-node cluster and its environment template ([deployment.md](deployment.md#docker-compose-cluster)). |
 | `README.md` | Overview and quick start, with links into `docs/`. |
 | `.gitignore` | Ignores `build/`, `build-*/`, `cmake-build-*/`, `out/`, CMake/CTest output, editor folders, and compiled files (`*.exe`, `*.o`, `*.a`, `*.dll`, …). |
 
@@ -155,7 +173,9 @@ Several directories also contain an empty `.gitkeep` file: the four module direc
 | [commands.md](commands.md) | Command syntax and exact output |
 | [web_gui.md](web_gui.md) | The web GUI: sections, state, code layout, local use |
 | [api.md](api.md) | HTTP API reference |
-| [deployment.md](deployment.md) | Deploying the frontend (Vercel) and backend (Render, Docker) |
+| [cluster.md](cluster.md), [replication.md](replication.md), [sharding.md](sharding.md) | Cluster, replication and sharding |
+| [troubleshooting.md](troubleshooting.md) | Errors and symptoms with causes and fixes |
+| [deployment.md](deployment.md) | Docker Compose cluster; deploying the frontend (Vercel) and backend (Render, Docker) |
 | [build_and_installation.md](build_and_installation.md) | Prerequisites, build, run, troubleshooting |
 | [testing.md](testing.md) | Test suite and how to run it |
 | [performance.md](performance.md) | Summary of the performance work |
@@ -164,7 +184,7 @@ Several directories also contain an empty `.gitkeep` file: the four module direc
 | [project_structure.md](project_structure.md) | This file |
 | [documentation_plan.md](documentation_plan.md) | Phase 15 documentation audit and plan |
 | [performance_metrics.md](performance_metrics.md), [benchmark_plan.md](benchmark_plan.md), [performance_analysis.md](performance_analysis.md), [bottleneck_analysis.md](bottleneck_analysis.md) | Detailed Phase 14 performance documents |
-| [benchmark_results/baseline.md](benchmark_results/baseline.md), [benchmark_results/comparison.md](benchmark_results/comparison.md), [benchmark_results/step2_memory.md](benchmark_results/step2_memory.md), [benchmark_results/step3_5.md](benchmark_results/step3_5.md), [benchmark_results/thread_pool_and_tcp.md](benchmark_results/thread_pool_and_tcp.md) | Recorded benchmark results |
+| [benchmark_results/baseline.md](benchmark_results/baseline.md), [benchmark_results/comparison.md](benchmark_results/comparison.md), [benchmark_results/step2_memory.md](benchmark_results/step2_memory.md), [benchmark_results/step3_5.md](benchmark_results/step3_5.md), [benchmark_results/thread_pool_and_tcp.md](benchmark_results/thread_pool_and_tcp.md), and the other files in `benchmark_results/` (RESP, reliability, metrics, persistence, cluster) | Recorded benchmark results |
 
 ## Generated directories (not in Git)
 

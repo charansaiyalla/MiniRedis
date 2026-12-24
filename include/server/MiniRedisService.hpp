@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +37,22 @@ struct Stats {
     std::uint64_t expiredKeys = 0;        // removed because their TTL ran out
     std::uint64_t evictedKeys = 0;        // removed to stay within the limit
     std::optional<std::size_t> processMemoryBytes; // whole process, if the OS reports it
+};
+
+// Decides where a parsed command runs. Installed by the cluster layer
+// (cluster/ClusterNode.hpp); without one, every command runs on this node.
+class CommandRouter {
+public:
+    virtual ~CommandRouter() = default;
+    // nullopt: execute the command here. Otherwise the reply to send
+    // instead (a CLUSTER subcommand's answer, the reply of the node that
+    // owns the key, or an error such as CROSSSLOT, TRYAGAIN or READONLY).
+    // When the command runs here, `hold` is kept alive until it has
+    // finished (the cluster holds a lock there, so a slot migration can
+    // wait for writes already admitted). Called on server worker threads,
+    // several at once.
+    [[nodiscard]] virtual std::optional<miniredis::processor::ReplyResult> route(
+        const miniredis::parser::Command& command, std::shared_ptr<void>& hold) = 0;
 };
 
 // Thread-safe front end to one MiniRedis engine, for servers with several
@@ -81,6 +98,33 @@ public:
     // (binary-safe); see Parser::parseArguments.
     [[nodiscard]] miniredis::processor::ReplyResult executeArguments(std::vector<std::string> arguments);
 
+    // Executes a parsed command on THIS node, without asking the router
+    // (the cluster layer runs forwarded commands and local reads with it).
+    [[nodiscard]] miniredis::processor::ReplyResult executeLocal(const miniredis::parser::Command& command);
+
+    // Installs the router (nullptr removes it). The router must outlive its
+    // installation; install it before the servers start.
+    void setRouter(CommandRouter* router) noexcept { router_.store(router); }
+
+    // Adds a gate consulted around every write command, after the
+    // persistence gate (replication: refuse writes on a replica, wait for
+    // replica acknowledgements). Install before the servers start; the
+    // gate must outlive the service's use of it.
+    void addWriteGate(miniredis::processor::WriteGate* gate);
+    void removeWriteGate(miniredis::processor::WriteGate* gate);
+
+    // The engine itself, for the cluster layer (snapshots for replicas,
+    // applying replicated mutations, shard migration). Thread-safe like
+    // every engine method.
+    [[nodiscard]] miniredis::storage::StorageEngine& storage() noexcept { return storage_; }
+    [[nodiscard]] const miniredis::storage::StorageEngine& storage() const noexcept { return storage_; }
+    // Takes a persistence snapshot now (no-op without persistence).
+    void snapshotNow();
+    // Makes every write so far durable now (PersistenceManager::syncAll).
+    // nullopt when it is, or when persistence is disabled (then the data
+    // lives in memory only); otherwise the reason.
+    [[nodiscard]] std::optional<std::string> syncPersistence();
+
     // Returns at most limit entries, sorted by key, plus the total count.
     [[nodiscard]] KeyListing listKeys(std::size_t limit) const;
 
@@ -116,6 +160,15 @@ public:
     void closePersistence();
 
 private:
+    // Runs every installed gate in order.
+    class GateChain final : public miniredis::processor::WriteGate {
+    public:
+        std::vector<miniredis::processor::WriteGate*> gates;
+        [[nodiscard]] std::optional<std::string> beforeWrite() override;
+        [[nodiscard]] std::optional<std::string> afterWrite() override;
+    };
+
+    [[nodiscard]] miniredis::processor::ReplyResult run(const miniredis::parser::Command& command);
     void registerMetrics();
     void recordCommand(miniredis::parser::CommandType type, bool failed,
                        std::chrono::steady_clock::duration elapsed) noexcept;
@@ -131,6 +184,8 @@ private:
     miniredis::storage::StorageEngine storage_;
     miniredis::parser::Parser parser_;
     miniredis::processor::CommandProcessor processor_;
+    GateChain gates_;
+    std::atomic<CommandRouter*> router_{nullptr};
     // Durable storage for storage_, if enabled. Before expiry_: recovery
     // completes before the worker starts.
     std::unique_ptr<miniredis::persistence::PersistenceManager> persistence_;

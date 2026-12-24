@@ -33,6 +33,9 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: 'PING', usage: 'PING', summary: 'PONG if the database responds', access: 'read' },
   { name: 'INFO', usage: 'INFO', summary: 'Basic database information', access: 'read' },
   { name: 'COMMANDS', usage: 'COMMANDS', summary: 'All commands with their syntax', access: 'read' },
+  // Read-only subcommands (INFO, NODES, HEALTH, ...) for every role; the
+  // administrative ones (SETUP, MIGRATE, PROMOTE, ...) for admins only.
+  { name: 'CLUSTER', usage: 'CLUSTER subcommand [arg ...]', summary: 'Cluster status; CLUSTER HELP lists subcommands', access: 'read' },
   { name: 'HELP', usage: 'HELP', summary: 'Help text', access: 'read' },
   { name: 'QUIT', usage: 'QUIT', summary: 'End the session (the server keeps running)', access: 'public' },
   { name: 'EXIT', usage: 'EXIT', summary: 'Same as QUIT here', access: 'public' },

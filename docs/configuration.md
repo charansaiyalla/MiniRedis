@@ -125,6 +125,28 @@ workers = 0
 | `security.max_failures` | `MINIREDIS_LOGIN_MAX_FAILURES` | `--login-max-failures` | `5` | servers | restart |
 | `security.lockout` | `MINIREDIS_LOGIN_LOCKOUT` | `--login-lockout` | `60` | servers | restart |
 | `security.session_timeout` | `MINIREDIS_SESSION_TIMEOUT` | `--session-timeout` | `1800` | HTTP server | restart |
+| `cluster.enabled` | `MINIREDIS_CLUSTER` | `--cluster` | `off` | servers | restart |
+| `cluster.name` | `MINIREDIS_CLUSTER_NAME` | `--cluster-name` | `miniredis` | servers | restart |
+| `cluster.node_id` | `MINIREDIS_NODE_ID` | `--node-id` | generated once | servers | restart |
+| `cluster.host` | `MINIREDIS_CLUSTER_HOST` | `--cluster-host` | `127.0.0.1` | servers | restart |
+| `cluster.port` | `MINIREDIS_CLUSTER_PORT` | `--cluster-port` | `16381` | servers | restart |
+| `cluster.advertise` | `MINIREDIS_CLUSTER_ADVERTISE` | `--cluster-advertise` | host:port | servers | restart |
+| `cluster.peers` | `MINIREDIS_CLUSTER_PEERS` | `--cluster-peers` | none | servers | restart |
+| `cluster.secret` | `MINIREDIS_CLUSTER_SECRET` | (none: secret) | none | servers | restart |
+| `cluster.dir` | `MINIREDIS_CLUSTER_DIR` | `--cluster-dir` | `<data_dir>/cluster` | servers | restart |
+| `cluster.connect_timeout` | `MINIREDIS_CLUSTER_CONNECT_TIMEOUT` | `--cluster-connect-timeout` | `2000` ms | servers | restart |
+| `cluster.request_timeout` | `MINIREDIS_CLUSTER_REQUEST_TIMEOUT` | `--cluster-request-timeout` | `5000` ms | servers | restart |
+| `cluster.heartbeat` | `MINIREDIS_CLUSTER_HEARTBEAT` | `--cluster-heartbeat` | `1000` ms | servers | restart |
+| `cluster.failure_timeout` | `MINIREDIS_CLUSTER_FAILURE_TIMEOUT` | `--cluster-failure-timeout` | `5000` ms | servers | restart |
+| `replication.role` | `MINIREDIS_CLUSTER_ROLE` | `--cluster-role` | `primary` | servers | first start only |
+| `replication.replica_of` | `MINIREDIS_REPLICA_OF` | `--replica-of` | none | servers | restart |
+| `replication.backlog` | `MINIREDIS_REPL_BACKLOG` | `--repl-backlog` | `16mb` | servers | restart |
+| `replication.min_replicas` | `MINIREDIS_MIN_REPLICAS` | `--min-replicas` | `0` | servers | restart |
+| `replication.ack_timeout` | `MINIREDIS_REPLICA_ACK_TIMEOUT` | `--replica-ack-timeout` | `1000` ms | servers | restart |
+| `replication.replica_reads` | `MINIREDIS_REPLICA_READS` | `--replica-reads` | `synced` | servers | restart |
+| `replication.max_lag` | `MINIREDIS_REPLICA_MAX_LAG` | `--replica-max-lag` | `5000` ms | servers | restart |
+| `replication.voters` | `MINIREDIS_CLUSTER_VOTERS` | `--cluster-voters` | none | servers | restart (every node, same list) |
+| `replication.lease` | `MINIREDIS_CLUSTER_LEASE` | `--cluster-lease` | `3000` ms | servers | restart |
 
 Notes:
 - **Value formats.**
@@ -135,10 +157,18 @@ Notes:
 - **More detail elsewhere:** persistence in [persistence.md](persistence.md),
   TCP and RESP in [networking.md](networking.md) and
   [protocol.md](protocol.md), HTTP in [api.md](api.md), security in
-  [security.md](security.md).
+  [security.md](security.md), the cluster in [cluster.md](cluster.md),
+  [replication.md](replication.md) and [sharding.md](sharding.md).
+- **Cluster checks.** With `cluster.enabled` on: the secret must have at
+  least 16 characters, a replica needs `replication.replica_of`, the
+  heartbeat must fit at least twice into the failure timeout, the cluster
+  port must not clash with a client port, and the cluster directory must be
+  writable. A bus on a non-loopback address logs a warning (the bus is
+  authenticated but not encrypted).
 - **Secrets.** `security.admin_password` has no command-line option, because
   other users can see a process's arguments. `--print-config` shows it as
-  `***`, and validation errors never repeat it.
+  `***`, and validation errors never repeat it. The same holds for
+  `cluster.secret`.
 - **Security checks.** With `security.auth` on, `http.allowed_origins` cannot be
   `*`, and the users file's directory must be writable. With it off, a server
   listening on an address other than loopback logs a warning at start-up.

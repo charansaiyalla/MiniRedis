@@ -9,6 +9,9 @@
 namespace miniredis::security {
 class Security;
 }
+namespace miniredis::cluster {
+class ClusterNode;
+}
 
 namespace miniredis::server {
 
@@ -54,6 +57,9 @@ public:
     // are registered; owners add more (e.g. the TCP servers). Probes must
     // outlive this object or be added only while it is used.
     [[nodiscard]] HealthMonitor& health();
+    // Serves GET /api/cluster from this node (nullptr: cluster disabled).
+    // The node must outlive the server's use of it.
+    void setCluster(miniredis::cluster::ClusterNode* cluster) noexcept;
 
 private:
     struct Impl;

@@ -27,7 +27,7 @@ estimated_memory_bytes:<<number>>
 max_memory_bytes:2400
 memory_usage_percent:<<number>>.<<number>>
 eviction_policy:lru
-commands:21
+commands:22
 miniredis> Error: Out of memory: this write needs an estimated <<number>> bytes, more than max_memory_bytes (2400) even after evicting every other key. Nothing was changed.
 miniredis> 0
 miniredis> 3

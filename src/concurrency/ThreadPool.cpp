@@ -4,6 +4,16 @@
 
 namespace miniredis::concurrency {
 
+namespace {
+
+// The pool whose worker loop the calling thread runs, if any. Set by the
+// worker itself, so it is exact: thread ids are not compared (a finished
+// worker's id may be reused by an unrelated thread, as on Linux), and no
+// std::thread object is read while another shutdown() may be joining it.
+thread_local const ThreadPool* t_workerOf = nullptr;
+
+} // namespace
+
 std::size_t ThreadPool::defaultWorkerCount() noexcept
 {
     const std::size_t hint = std::thread::hardware_concurrency();
@@ -63,6 +73,7 @@ bool ThreadPool::enqueue(Task task, bool wait)
 
 void ThreadPool::workerLoop()
 {
+    t_workerOf = this;
     for (;;) {
         Task task;
         {
@@ -88,12 +99,10 @@ void ThreadPool::workerLoop()
 void ThreadPool::shutdown()
 {
     // Checked first, so a refused call changes nothing: the pool keeps
-    // accepting and running tasks. workers_ is fixed after construction.
-    const auto self = std::this_thread::get_id();
-    for (const auto& worker : workers_) {
-        if (worker.get_id() == self) {
-            throw std::logic_error("ThreadPool: shutdown() called from one of its own tasks");
-        }
+    // accepting and running tasks. (The std::thread objects are read only
+    // under joinMutex_, since another shutdown() may be joining them.)
+    if (t_workerOf == this) {
+        throw std::logic_error("ThreadPool: shutdown() called from one of its own tasks");
     }
     {
         const std::lock_guard lock(mutex_);

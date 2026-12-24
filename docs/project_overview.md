@@ -45,19 +45,19 @@ By default MiniRedis keeps its data only as long as the process. With `MINIREDIS
 
 | | Redis | MiniRedis |
 |---|---|---|
-| Access | Network server (TCP, RESP protocol), many clients | Local interactive program reading standard input; optionally a TCP server with its own line protocol (not RESP), and a JSON HTTP API |
+| Access | Network server (TCP, RESP protocol), many clients | Local interactive program reading standard input; TCP servers speaking a RESP2 subset and their own line protocol; a JSON HTTP API with a web GUI |
 | Data types | Strings, lists, hashes, sets, sorted sets, streams, … | Strings only |
-| Persistence | RDB snapshots, append-only file | None |
+| Persistence | RDB snapshots, append-only file | Optional: checksummed append-only file and atomic snapshots |
 | Expiry and eviction | TTL with second and millisecond commands; several eviction policies (approximate LRU/LFU, random, volatile) | TTL in whole seconds (`EXPIRE`, `TTL`, `PERSIST`, `SET ... EX`); exact LRU eviction under an optional estimated-memory limit |
 | Concurrency | Single-threaded command execution with I/O threads | A thread-safe engine with one mutex; a background expiry thread; for TCP, one I/O thread plus a worker thread pool |
-| Scale | Replication, clustering | Single process |
-| Command set | Hundreds of commands | 21: `SET`, `GET`, `DELETE`, `EXISTS`, `MSET`, `MGET`, `INCR`, `DECR`, `EXPIRE`, `TTL`, `PERSIST`, `SIZE`, `DBSIZE`, `CLEAR`, `FLUSHDB`, `PING`, `INFO`, `COMMANDS`, `HELP`, `QUIT`, `EXIT` |
+| Scale | Replication, Sentinel and Redis Cluster (automatic failover, client redirects) | Single process, or an experimental cluster: replication with manual failover, 16384 hash slots with server-side forwarding, no consensus |
+| Command set | Hundreds of commands | 22: `CLUSTER`, `SET`, `GET`, `DELETE`, `EXISTS`, `MSET`, `MGET`, `INCR`, `DECR`, `EXPIRE`, `TTL`, `PERSIST`, `SIZE`, `DBSIZE`, `CLEAR`, `FLUSHDB`, `PING`, `INFO`, `COMMANDS`, `HELP`, `QUIT`, `EXIT` |
 
-Some MiniRedis commands also differ from the Redis command of a similar name. For example, Redis uses `DEL` where MiniRedis uses `DELETE`; a MiniRedis `SET` value is the rest of the line rather than a quoted argument; `MGET` prints numbered plain-text lines; and `PING` takes no message. `DBSIZE` and `FLUSHDB` are accepted as the Redis names for `SIZE` and `CLEAR`. **MiniRedis is not a Redis replacement and is not compatible with Redis clients.**
+Some MiniRedis commands also differ from the Redis command of a similar name. For example, Redis uses `DEL` where MiniRedis uses `DELETE`; a MiniRedis `SET` value is the rest of the line rather than a quoted argument; `MGET` prints numbered plain-text lines; and `PING` takes no message. `DBSIZE` and `FLUSHDB` are accepted as the Redis names for `SIZE` and `CLEAR`. **MiniRedis is not a Redis replacement.** Redis clients can connect to its RESP port and send MiniRedis' own commands, but most Redis tools expect commands MiniRedis does not have, and Redis cluster clients do not work with its cluster.
 
 ## What MiniRedis supports
 
-- 21 commands ([commands.md](commands.md)): single-key `SET`, `GET`, `DELETE`, `EXISTS`; multi-key `MSET`, `MGET`; 64-bit counters `INCR`, `DECR`; expiry `EXPIRE`, `TTL`, `PERSIST` and `SET key value EX seconds`; `SIZE`/`DBSIZE`, `CLEAR`/`FLUSHDB`; `PING`, `INFO`, `COMMANDS`, `HELP`; and `QUIT`, `EXIT`.
+- 22 commands ([commands.md](commands.md)), including `CLUSTER` for cluster status and administration: single-key `SET`, `GET`, `DELETE`, `EXISTS`; multi-key `MSET`, `MGET`; 64-bit counters `INCR`, `DECR`; expiry `EXPIRE`, `TTL`, `PERSIST` and `SET key value EX seconds`; `SIZE`/`DBSIZE`, `CLEAR`/`FLUSHDB`; `PING`, `INFO`, `COMMANDS`, `HELP`; and `QUIT`, `EXIT`.
 - Key expiry on a monotonic clock, with lazy, write-time and background removal.
 - An optional memory limit (`MINIREDIS_MAX_MEMORY`) on the engine's estimated memory, with least-recently-used eviction and counters in `INFO`.
 - A thread-safe storage engine, so the background expiry thread and the HTTP and TCP servers' threads can share it.
@@ -68,10 +68,12 @@ Some MiniRedis commands also differ from the Redis command of a similar name. Fo
 - Clear error messages for unknown commands and wrong arguments, after which the session continues.
 - Windows (CRLF) and Unix (LF) line endings, and end-of-file as a clean way to stop.
 - Piped or redirected input, so scripts of commands can be run non-interactively.
+- RESP2 (a subset) with a C++ client library, optional authentication with roles, metrics, optional persistence, a configuration system, and a web GUI ([README](../README.md#features)).
+- An experimental cluster: membership with failure detection, replication with manual failover, and sharding with slot migration ([cluster.md](cluster.md)).
 
 ## What MiniRedis does not support
 
-The following are not supported: persistence, the Redis protocol (the HTTP server speaks JSON and the TCP server its own line protocol), data types other than strings, millisecond TTL commands, eviction policies other than LRU, parallel command execution (one lock serialises the engine), authentication, TLS, replication and clustering. [limitations_and_future_scope.md](limitations_and_future_scope.md) lists these limitations and separates them clearly from possible future work.
+The following are not supported: the full Redis protocol and command set (only a RESP2 subset with MiniRedis' own commands), data types other than strings, millisecond TTL commands, eviction policies other than LRU, parallel command execution (one lock serialises the engine), built-in TLS, consensus-based or automatic failover, and Redis cluster client redirects. [limitations_and_future_scope.md](limitations_and_future_scope.md) lists these limitations and separates them clearly from possible future work.
 
 ## Project goals
 

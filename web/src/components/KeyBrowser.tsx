@@ -6,7 +6,7 @@ import { formatCount } from '../lib/format.ts';
 import { filterToPattern } from '../lib/keys.ts';
 import { Freshness } from './Freshness.tsx';
 import { KeyValueRow } from './KeyValueRow.tsx';
-import { DisconnectedNotice, Notice } from './Notice.tsx';
+import { DisconnectedNotice, Notice, RequestErrorNotice } from './Notice.tsx';
 
 interface KeyBrowserProps {
   client: ApiClient;
@@ -175,7 +175,7 @@ export function KeyBrowser(props: KeyBrowserProps) {
         </Notice>
       )}
       {!connected && <DisconnectedNotice apiUrl={client.baseUrl} />}
-      {connected && keys.error !== undefined && <DisconnectedNotice apiUrl={client.baseUrl} detail={keys.error} />}
+      {connected && keys.error !== undefined && <RequestErrorNotice detail={keys.error} hasData={keys.data !== undefined} />}
       {connected && listing === undefined && keys.error === undefined && <p className="muted">Loading…</p>}
 
       {listing !== undefined && listing.total === 0 && (
@@ -196,6 +196,18 @@ export function KeyBrowser(props: KeyBrowserProps) {
 
       {listing !== undefined && listing.total > 0 && listing.entries.length === 0 && (
         <p className="muted">No keys match {pattern === '' ? 'on this page' : <code>{pattern}</code>}.</p>
+      )}
+
+      {listing !== undefined && listing.entries.length === 0 && page > 0 && (
+        // A later page emptied (its keys were deleted or expired): a way back.
+        <div className="pager">
+          <button type="button" className="button" onClick={() => setCursors((previous) => previous.slice(0, -1))}>
+            ← Previous
+          </button>
+          <button type="button" className="button" onClick={() => setCursors([''])}>
+            First page
+          </button>
+        </div>
       )}
 
       {listing !== undefined && listing.entries.length > 0 && (

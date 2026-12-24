@@ -22,10 +22,12 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "cluster/ClusterNode.hpp"
 #include "config/Config.hpp"
 #include "log/Logger.hpp"
 #include "metrics/Metrics.hpp"
@@ -56,8 +58,10 @@ std::unique_ptr<miniredis::net::TcpServer> startTcp(const char* label, const min
     try {
         auto server = make();
         const std::uint16_t port = server->start();
-        std::cout << label << " on " << config.host << ':' << port << " (" << server->workerCount()
-                  << " worker threads, at most " << config.maxConnections << " connections)" << std::endl;
+        // log::print: one piece, never split by a log record from another thread.
+        miniredis::log::print(std::string(label) + " on " + config.host + ':' + std::to_string(port) + " (" +
+                              std::to_string(server->workerCount()) + " worker threads, at most " +
+                              std::to_string(config.maxConnections) + " connections)\n");
         return server;
     } catch (const std::exception& error) {
         miniredis::log::fatal("main", std::string("Could not start the ") + label + " server: " + error.what());
@@ -119,7 +123,26 @@ int main(int argc, char** argv)
     miniredis::security::Security& security = *securityStorage;
     miniredis::server::MiniRedisService& service = *serviceStorage;
     service.metrics().setEnabled(settings.metricsEnabled);
+    // The cluster node (docs/cluster.md) routes commands and gates writes,
+    // so it starts before any client can connect and stops after the
+    // client servers (it is declared before them).
+    std::unique_ptr<miniredis::cluster::ClusterNode> cluster;
+    if (settings.cluster.enabled) {
+        try {
+            cluster = std::make_unique<miniredis::cluster::ClusterNode>(settings.cluster, service,
+                                                                        settings.persistence.enabled);
+            cluster->start();
+        } catch (const std::exception& error) {
+            return fail(std::string("Could not start the cluster node: ") + error.what());
+        }
+    }
     miniredis::server::HttpServer server(service, config, &security);
+    std::vector<miniredis::metrics::Registration> clusterMetrics;
+    if (cluster) {
+        server.setCluster(cluster.get());
+        server.health().add(cluster->healthProbe());
+        clusterMetrics = cluster->registerMetrics(service.metrics());
+    }
     std::unique_ptr<miniredis::net::TcpServer> tcpServer;
     std::unique_ptr<miniredis::net::TcpServer> respServer;
     // Declared after the servers they read, so destroyed before them.
@@ -137,7 +160,7 @@ int main(int argc, char** argv)
             serverMetrics.push_back(std::move(registration));
         }
     } else {
-        std::cout << "TCP server disabled (MINIREDIS_TCP_ENABLED)" << std::endl;
+        miniredis::log::print("TCP server disabled (MINIREDIS_TCP_ENABLED)\n");
     }
     if (settings.respEnabled) {
         respServer = startTcp("RESP protocol", settings.resp, [&] {
@@ -153,28 +176,36 @@ int main(int argc, char** argv)
             serverMetrics.push_back(std::move(registration));
         }
     } else {
-        std::cout << "RESP server disabled (MINIREDIS_RESP_ENABLED)" << std::endl;
+        miniredis::log::print("RESP server disabled (MINIREDIS_RESP_ENABLED)\n");
     }
 
     const int port = server.bind();
     if (port < 0) {
         return fail("could not listen on " + config.host + ':' + std::to_string(config.port));
     }
-
-    std::cout << "MiniRedisServer listening on http://" << config.host << ':' << port << '\n'
-              << "Allowed browser origins:";
-    for (const std::string& origin : config.allowedOrigins) {
-        std::cout << ' ' << origin;
+    if (cluster) {
+        cluster->setClientAddress(settings.resp.host, respServer ? respServer->port() : 0,
+                                  tcpServer ? tcpServer->port() : 0, static_cast<std::uint16_t>(port));
+        miniredis::log::print("Cluster '" + settings.cluster.name + "': node " + cluster->id() + ", bus " +
+                              settings.cluster.bindHost + ':' + std::to_string(cluster->busPort()) + '\n');
     }
-    std::cout << "\nMemory limit: "
-              << (config.maxMemoryBytes ? std::to_string(*config.maxMemoryBytes) + " bytes (estimated usage, LRU eviction)"
-                                        : std::string("none"))
-              << '\n'
-              << miniredis::persistence::describePersistence(settings.persistence) << '\n'
-              << (security.enabled() ? "Authentication: on (users in " + settings.security.usersFile.string() + ")"
-                                     : std::string("Authentication: off (every client has full access; "
-                                                   "MINIREDIS_AUTH=on requires a login)"))
-              << "\nPress Ctrl+C to stop." << std::endl;
+
+    std::ostringstream banner;
+    banner << "MiniRedisServer listening on http://" << config.host << ':' << port << '\n'
+           << "Allowed browser origins:";
+    for (const std::string& origin : config.allowedOrigins) {
+        banner << ' ' << origin;
+    }
+    banner << "\nMemory limit: "
+           << (config.maxMemoryBytes ? std::to_string(*config.maxMemoryBytes) + " bytes (estimated usage, LRU eviction)"
+                                     : std::string("none"))
+           << '\n'
+           << miniredis::persistence::describePersistence(settings.persistence) << '\n'
+           << (security.enabled() ? "Authentication: on (users in " + settings.security.usersFile.string() + ")"
+                                  : std::string("Authentication: off (every client has full access; "
+                                                "MINIREDIS_AUTH=on requires a login)"))
+           << "\nPress Ctrl+C to stop.\n";
+    miniredis::log::print(banner.str());
     miniredis::log::info("main", "MiniRedisServer started");
 
     // The watcher turns a signal into HttpServer::stop(), which makes
@@ -215,7 +246,7 @@ int main(int argc, char** argv)
     const bool ok = server.listen();
     listenEnded = true;
     watcher.join();
-    std::cout << "Stopping..." << std::endl;
+    miniredis::log::print("Stopping...\n");
     if (!ok && !ShutdownSignal::requested()) {
         miniredis::log::error("main", "The HTTP server stopped unexpectedly");
     }
@@ -224,8 +255,16 @@ int main(int argc, char** argv)
     serverMetrics.clear();
     respServer.reset();
     tcpServer.reset();
+    clusterMetrics.clear();
+    if (cluster) {
+        cluster->stop();
+    }
     // No client can send a write any more: final snapshot and flush.
     service.closePersistence();
+    if (cluster) {
+        // The data on disk now matches the replication position.
+        cluster->markCleanShutdown();
+    }
     miniredis::log::info("main", "Shutdown complete");
     ShutdownSignal::markShutdownComplete();
     return (ok && !tcpFailed) ? 0 : 1;

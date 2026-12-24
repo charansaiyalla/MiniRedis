@@ -32,6 +32,7 @@
 #include <string_view>
 #include <vector>
 
+#include "cluster/ClusterTypes.hpp"
 #include "log/Logger.hpp"
 #include "net/TcpServerConfig.hpp"
 #include "persistence/PersistenceManager.hpp"
@@ -157,6 +158,7 @@ struct Config {
     miniredis::security::SecurityConfig security;
     // Metrics collection (TcpServer, HttpServer); see also http.metrics*.
     bool metricsEnabled = true;
+    miniredis::cluster::ClusterConfig cluster; // servers only
     // The raw values, for --print-config and reload comparisons.
     RawConfig raw;
     std::optional<std::filesystem::path> configFile;

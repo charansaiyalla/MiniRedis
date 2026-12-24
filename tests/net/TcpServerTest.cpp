@@ -416,6 +416,32 @@ void linesAfterQuitAreNotRun()
     CHECK(fixture.service.execute("EXISTS after").message == "0");
 }
 
+// A web page can make a browser send an HTTP request to this port, with
+// commands in its body. The request line closes the connection before any
+// later line runs.
+void httpRequestsAreRefused()
+{
+    Fixture fixture;
+    {
+        auto client = fixture.connect();
+        client->sendRaw("POST / HTTP/1.1\r\nHost: 127.0.0.1:6380\r\nContent-Length: 13\r\n\r\nSET hijack 1\n");
+        CHECK(client->readResponse().status == ResponseStatus::Bye);
+        CHECK(client->waitForClose());
+    }
+    {
+        auto client = fixture.connect();
+        client->sendRaw("Host: localhost\r\nSET hijack 2\n");
+        CHECK(client->readResponse().status == ResponseStatus::Bye);
+        CHECK(client->waitForClose());
+    }
+    CHECK(fixture.service.execute("EXISTS hijack").message == "0");
+    // Ordinary commands that merely start like a method still work.
+    auto client = fixture.connect();
+    client->sendRaw("SET get 1\nGET get\n");
+    CHECK(isOk(client->readResponse(), "OK"));
+    CHECK(isOk(client->readResponse(), "1"));
+}
+
 void incompleteCommandAtDisconnectIsDiscarded()
 {
     Fixture fixture;
@@ -732,16 +758,28 @@ void idleTimeoutDropsAClientThatNeverReads()
 void slowReaderIsNotIdle()
 {
     // A client that keeps reading a large response is making progress.
+    // The response (about 43 MB) must outlast what the operating system
+    // buffers on loopback (Linux takes the whole of a 5 MB one at once), so
+    // the server is still sending while the client reads: once every byte is
+    // in the kernel, the server cannot see the client read, and a client that
+    // then sends nothing is idle. The server sees progress only when the
+    // socket accepts more bytes, which on Linux comes in bursts (about 0.4 s
+    // apart at this reading speed), so the timeout is the smallest one a user
+    // can configure, 1 s, not a shorter one.
     TcpServerConfig config = testConfig();
-    config.idleTimeout = 300ms;
+    config.idleTimeout = 1s;
     Fixture fixture(config);
     auto client = fixture.connect();
     CHECK(isOk(client->request("SET big " + std::string(900 * 1024, 'r')), "OK"));
-    client->sendRaw("MGET big big big big big big\n");
+    std::string mget = "MGET";
+    for (int i = 0; i < 48; ++i) {
+        mget += " big";
+    }
+    client->sendRaw(mget + "\n");
     std::string received;
     char buffer[16 * 1024];
     const auto start = std::chrono::steady_clock::now();
-    while (std::chrono::steady_clock::now() - start < 1200ms) {
+    while (std::chrono::steady_clock::now() - start < 2500ms) {
         const IoResult result = client->socket().receive(buffer, sizeof(buffer));
         if (result.status != IoStatus::Ok) {
             break;
@@ -884,6 +922,7 @@ int main()
         {"oversized line is rejected", oversizedLineIsRejected},
         {"QUIT and EXIT end only that session", quitAndExitEndOnlyThatSession},
         {"lines after QUIT are not run", linesAfterQuitAreNotRun},
+        {"HTTP requests are refused", httpRequestsAreRefused},
         {"incomplete command at disconnect is discarded", incompleteCommandAtDisconnectIsDiscarded},
         {"half-closed client is still answered", halfClosedClientIsStillAnswered},
         {"abrupt disconnects do not hurt the server", abruptDisconnectsDoNotHurtTheServer},

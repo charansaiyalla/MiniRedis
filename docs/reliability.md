@@ -59,7 +59,7 @@ On Windows, console events arrive on a system thread, and closing the console wi
 
 If a server's I/O loop fails on its own, the program logs an `ERROR` and performs the same sequence, then exits with status 1. A second Ctrl+C during shutdown is ignored: the first reason is kept, and the handler stays installed.
 
-**`docker stop`.** The container runs `MiniRedisServer` as PID 1 (the exec form of `CMD`), so it receives SIGTERM directly and shuts down as above, well within Docker's 10-second grace period. Docker was not running on the development machine, so this was verified by sending SIGTERM to the same code paths. SIGTERM is tested in-process with `raise(SIGTERM)`. A real signal is delivered to the real executable with Ctrl+Break in the tests ([§8](#8-tests)). A test inside a container is still to be done.
+**`docker stop`.** The container runs `MiniRedisServer` as PID 1 (the exec form of `CMD`), so it receives SIGTERM directly and shuts down as above, well within Docker's 10-second grace period. This was run: `docker stop` ended a single container in about a second with exit code 0, and every node of the Compose cluster likewise, after writing its final snapshot ([testing.md](testing.md#linux-and-docker)). SIGTERM is also tested in-process with `raise(SIGTERM)`, and a real signal is delivered to the real executable with Ctrl+Break in the tests ([§8](#8-tests)).
 
 ## 4. Health checks
 

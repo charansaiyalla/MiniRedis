@@ -334,6 +334,17 @@ void printConfigShowsSources()
     CHECK(text.find("resp.port = 6381    # default") != std::string::npos);
     CHECK(text.find("http.port") == std::string::npos);
 
+    // Paths are shown as written: a Windows path keeps its backslashes
+    // (they are not escaped as \x5c, unlike client text in log lines).
+    const std::string directory = fs::temp_directory_path().string();
+    std::ostringstream pathOut;
+    const Startup paths = loadForStartup(Program::TcpServer, {"--print-config"},
+                                         environmentOf({{"MINIREDIS_DATA_DIR", directory}}), {}, pathOut, errors);
+    CHECK(paths.exitCode == 0);
+    CHECK(pathOut.str().find("persistence.data_dir = " + directory + "    # set in the environment") !=
+          std::string::npos);
+    CHECK(pathOut.str().find("\\x5c") == std::string::npos);
+
     std::ostringstream checkOut;
     const Startup bad = loadForStartup(Program::TcpServer, {"--tcp-port", "x", "--check-config"}, environmentOf({}),
                                        {}, checkOut, errors);

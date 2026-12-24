@@ -5,7 +5,19 @@ import { isWriteCommand } from './consoleEntries.ts';
 
 describe('isWriteCommand', () => {
   it('recognises every command that can change data, in any case', () => {
-    for (const line of ['SET a 1', 'mset a 1 b 2', 'Incr n', 'DECR n', 'delete a', 'CLEAR', '  flushdb', 'EXPIRE a 10', 'persist a']) {
+    for (const line of [
+      'SET a 1',
+      'mset a 1 b 2',
+      'Incr n',
+      'DECR n',
+      'delete a',
+      'CLEAR',
+      '  flushdb',
+      'EXPIRE a 10',
+      'persist a',
+      'CLUSTER MIGRATE 0-99 abc',
+      'cluster promote',
+    ]) {
       assert.equal(isWriteCommand(line), true, line);
     }
   });

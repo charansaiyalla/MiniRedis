@@ -6,7 +6,7 @@ import { formatBytes, formatCount, formatMicros, formatRate } from '../lib/forma
 import { metricValue, monitorSample, valuesByLabel, type MonitorSample } from '../lib/metrics.ts';
 import { Freshness } from './Freshness.tsx';
 import { LineChart, type ChartPoint } from './LineChart.tsx';
-import { DisconnectedNotice, Notice } from './Notice.tsx';
+import { DisconnectedNotice, Notice, RequestErrorNotice } from './Notice.tsx';
 import { StatCard } from './StatCard.tsx';
 
 interface MonitoringProps {
@@ -75,7 +75,7 @@ export function Monitoring({ client, connected, intervalMs, paused, onRequestFai
         </Notice>
       )}
       {connected && !disabled && metrics.error !== undefined && (
-        <DisconnectedNotice apiUrl={client.baseUrl} detail={metrics.error} />
+        <RequestErrorNotice detail={metrics.error} hasData={reading !== undefined} />
       )}
       {connected && reading === undefined && metrics.error === undefined && <p className="muted">Loading…</p>}
 

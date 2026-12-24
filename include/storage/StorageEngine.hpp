@@ -98,6 +98,19 @@ private:
     std::size_t needed_;
 };
 
+// Thrown by a write that the write guard refused (see
+// StorageEngine::setWriteGuard). Nothing was changed. The message is the
+// guard's, e.g. a cluster primary's "CLUSTERDOWN ... write lease ..." text.
+class WriteRefusedError : public std::runtime_error {
+public:
+    explicit WriteRefusedError(const std::string& message) : std::runtime_error(message) {}
+};
+
+// Decides at a write's commit point whether this store may still change:
+// nullopt to allow, or the reason to refuse. Called with the engine's lock
+// held, so it must be quick and must not call back into the engine.
+using WriteGuard = std::function<std::optional<std::string>()>;
+
 // In-memory key-value store backing MiniRedis.
 //
 // Keys are case-sensitive, non-empty strings. Values are arbitrary strings
@@ -363,6 +376,46 @@ public:
     // server was down). Not journaled; not subject to the memory limit.
     // Returns false for a mutation that found nothing to change.
     bool applyMutation(const Mutation& mutation);
+
+    // --- Replication support --------------------------------------------------
+    //
+    // A second journal that receives every group after the persistence
+    // journal, under the same lock (replication streams it to replicas).
+    void setObserver(Journal observer);
+
+    // --- Write ownership -------------------------------------------------------
+    //
+    // Installs (or, with an empty function, removes) the write guard. It is
+    // the COMMIT POINT of every write: it runs under the engine's lock at
+    // the start of set, setMany, incrementBy, remove, expire, persist and
+    // clear, and of applyGroup(..., Ownership::Required), before anything
+    // changes. If it refuses, the write throws WriteRefusedError and changes
+    // nothing (not even expired keys). If it allows, the write happens in the
+    // same critical section: no other write, read, journal append or
+    // observer call can come between the check and the change. A cluster
+    // primary uses it to tie every write to its write lease (a write that
+    // waited for the lock while the lease ran out is refused, not applied).
+    // Not guarded: replication and recovery (applyGroup with
+    // Ownership::Bypass, replaceAll, applyMutation) and expiry
+    // (removeExpired, lazy expiry on reads), which follow decisions already
+    // made, and evictions inside an allowed write.
+    void setWriteGuard(WriteGuard guard);
+    enum class Ownership {
+        Bypass,   // replication stream, cleanup of slots this node gave away
+        Required, // data this node takes ownership of (a migration import)
+    };
+    // Applies a group of mutations received from elsewhere (a replication
+    // stream, a shard migration) as one operation: atomically with respect
+    // to every other call, exactly as applyMutation does each one, and
+    // JOURNALED (unlike applyMutation), so this node's persistence keeps
+    // them. Not subject to the memory limit. Returns how many changed
+    // something. Throws std::invalid_argument for an empty key in a Set,
+    // before anything changes.
+    std::size_t applyGroup(const std::vector<Mutation>& group, Ownership ownership = Ownership::Bypass);
+    // Replaces every entry with `entries` in one operation (a replica's
+    // initial synchronisation): readers see either all of the old data or
+    // all of the new. Journaled as a Clear followed by one Set per entry.
+    void replaceAll(const std::vector<SnapshotEntry>& entries, std::uint64_t lastVersion);
     // Raises the version counter to at least `version` (from a snapshot).
     void restoreLastVersion(std::uint64_t version);
     // Shrinks the hash table's bucket array to what the current keys need
@@ -485,6 +538,12 @@ private:
     // (by JournalScope, on success and on failure alike, so evictions that
     // did happen are recorded). Empty unless journal_ is set.
     Journal journal_;
+    Journal observer_;
+    WriteGuard writeGuard_;
+    // With the lock held: throws WriteRefusedError if the guard refuses.
+    void checkWriteGuard() const;
+    [[nodiscard]] bool journaling() const noexcept { return journal_ || observer_; }
+    bool applyLocked(const Mutation& mutation, TimePoint current);
     mutable std::vector<Mutation> journalBuffer_;
     friend class JournalScope;
     void record(Mutation mutation) const;

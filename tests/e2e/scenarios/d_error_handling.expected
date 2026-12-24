@@ -24,6 +24,7 @@ miniredis> Available commands (command names are case-insensitive):
   PING                             Reply PONG if the database is responding.
   INFO                             Show basic database information.
   COMMANDS                         List all commands with their syntax.
+  CLUSTER subcommand [arg ...]     Cluster status and administration; CLUSTER HELP lists the subcommands.
   HELP                             Show this help message.
   QUIT                             End this session.
   EXIT                             Quit MiniRedis.

@@ -79,6 +79,19 @@ void compactBuffer(std::string& buffer, std::size_t& pos)
 
 // --- Encoding ------------------------------------------------------------------
 
+bool hasErrorCode(std::string_view message) noexcept
+{
+    static constexpr std::string_view kCodes[] = {"NOAUTH ",      "WRONGPASS ",  "NOPERM ",   "CROSSSLOT ",
+                                                  "TRYAGAIN ",    "CLUSTERDOWN ", "READONLY ", "NOREPLICAS ",
+                                                  "STALEMAP ",    "REPLICALAG ",  "MOVED "};
+    for (const std::string_view code : kCodes) {
+        if (message.substr(0, code.size()) == code) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void appendRespReply(std::string& out, const Reply& reply)
 {
     switch (reply.type) {
@@ -87,10 +100,10 @@ void appendRespReply(std::string& out, const Reply& reply)
         return;
     case Reply::Type::Error: {
         // MiniRedis errors are reported with the generic code ERR, except
-        // the authentication errors, which carry Redis's own codes so that
-        // clients can tell them apart.
-        const bool coded = reply.text.rfind("NOAUTH ", 0) == 0 || reply.text.rfind("WRONGPASS ", 0) == 0 ||
-                           reply.text.rfind("NOPERM ", 0) == 0;
+        // the authentication and cluster errors, which carry their own
+        // codes (Redis's, where Redis has one) so that clients can tell
+        // them apart.
+        const bool coded = hasErrorCode(reply.text);
         std::string text = coded ? std::string() : std::string("ERR ");
         text += reply.text;
         appendLine(out, '-', text);
@@ -167,9 +180,11 @@ std::optional<std::vector<std::string>> RespRequestDecoder::next()
     }
     std::vector<std::string> request = std::move(complete_.front());
     complete_.pop_front();
+    std::size_t cost = kRequestOverhead;
     for (const std::string& argument : request) {
-        completeBytes_ -= argument.size();
+        cost += argument.size() + kArgumentOverhead;
     }
+    completeBytes_ -= std::min(completeBytes_, cost);
     return request;
 }
 
@@ -180,17 +195,15 @@ bool RespRequestDecoder::hasPartialRequest() const noexcept
 
 std::size_t RespRequestDecoder::bufferedBytes() const noexcept
 {
-    std::size_t partial = 0;
-    for (const std::string& argument : arguments_) {
-        partial += argument.size();
-    }
-    return (buffer_.size() - pos_) + completeBytes_ + partial;
+    // O(1): the TCP server asks on every pass of its I/O loop.
+    return (buffer_.size() - pos_) + completeBytes_ + partialBytes_;
 }
 
 void RespRequestDecoder::fail(std::string reason)
 {
     error_ = "Protocol error: " + std::move(reason);
     arguments_.clear();
+    partialBytes_ = 0;
     buffer_.clear();
     pos_ = 0;
 }
@@ -221,9 +234,8 @@ std::optional<std::string_view> RespRequestDecoder::headerLine()
 
 void RespRequestDecoder::finishRequest()
 {
-    for (const std::string& argument : arguments_) {
-        completeBytes_ += argument.size();
-    }
+    completeBytes_ += partialBytes_ + kRequestOverhead;
+    partialBytes_ = 0;
     complete_.push_back(std::move(arguments_));
     arguments_ = {};
     requestBytes_ = 0;
@@ -265,6 +277,7 @@ void RespRequestDecoder::decode()
             }
             expectedArguments_ = static_cast<std::size_t>(*count);
             arguments_.clear();
+            partialBytes_ = 0;
             arguments_.reserve(std::min<std::size_t>(expectedArguments_, 1024));
             state_ = State::BulkHeader;
             break;
@@ -294,6 +307,7 @@ void RespRequestDecoder::decode()
             requestBytes_ += static_cast<std::size_t>(bytes) + 2;
             bulkRemaining_ = static_cast<std::size_t>(bytes);
             arguments_.emplace_back();
+            partialBytes_ += kArgumentOverhead;
             // Reserve only what has arrived: a client cannot make the server
             // allocate a large declared length it never sends.
             arguments_.back().reserve(std::min(bulkRemaining_, buffer_.size() - pos_));
@@ -303,6 +317,7 @@ void RespRequestDecoder::decode()
         case State::BulkData: {
             const std::size_t take = std::min(available, bulkRemaining_);
             arguments_.back().append(buffer_, pos_, take);
+            partialBytes_ += take;
             pos_ += take;
             bulkRemaining_ -= take;
             if (bulkRemaining_ > 0) {

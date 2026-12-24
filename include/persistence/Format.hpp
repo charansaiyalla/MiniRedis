@@ -60,6 +60,11 @@ struct AofRecord {
 void appendAofRecord(std::string& out, std::uint64_t sequence, const std::vector<miniredis::storage::Mutation>& group,
                      std::int64_t wallNowMs);
 
+// Decodes exactly one record as appendAofRecord wrote it (marker, length,
+// checksum, payload; nothing before or after). nullopt if it is not one
+// valid record. Replication sends records in this format.
+[[nodiscard]] std::optional<AofRecord> decodeAofRecord(std::string_view bytes);
+
 // Result of reading one segment.
 struct AofScan {
     enum class End {

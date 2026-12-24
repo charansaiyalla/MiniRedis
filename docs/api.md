@@ -157,6 +157,45 @@ What the server is and how it is set up, for the GUI's Server Info page. Any rol
 
 `configuration` lists every setting the server uses, with secrets shown as `***`. It is `null` unless the caller is an administrator, or authentication is off.
 
+## GET /api/cluster
+
+This node's view of the cluster, for the GUI's Cluster page ([cluster.md](cluster.md)). Any role may call it. Without clustering it answers `{"enabled": false}`.
+
+```json
+{
+  "enabled": true, "name": "miniredis", "self": "18c308a5…", "state": "healthy", "health": "ok",
+  "problems": [],
+  "members": [{"id": "18c308a5…", "self": true, "state": "healthy", "role": "primary",
+               "bus": "127.0.0.1:27601", "clientHost": "127.0.0.1", "respPort": 27611, "tcpPort": 27621,
+               "httpPort": 8090, "epoch": 0, "group": "18c308a5…", "primaryId": "", "replOffset": 19,
+               "fenced": false, "synced": false, "mapVersion": 1, "startedUnixMs": 1797946100000,
+               "lastHeardMsAgo": 0, "failures": 0, "lastError": ""}],
+  "replication": {"role": "primary", "epoch": 0, "fenced": false, "fenceReason": "",
+                  "replId": "942602ea…", "offset": 19, "backlogFirstOffset": 1, "backlogBytes": 1146,
+                  "minReplicas": 0,
+                  "replicas": [{"id": "d5e7a3da…", "address": "127.0.0.1:27603", "ackedOffset": 19,
+                                "lagRecords": 0, "lastSeenMsAgo": 262, "online": true, "fullSync": false}],
+                  "primaryAddress": "", "primaryId": "", "linkState": "stopped", "synced": false,
+                  "primaryOffset": 0, "lagRecords": 0, "lagMs": -1, "syncBytesDone": 0, "syncBytesTotal": 0,
+                  "fullSyncs": 0, "partialSyncs": 0, "lastError": "",
+                  "coordination": {"coordinated": false, "voters": 0, "quorum": 0, "voter": false,
+                                   "leaseMs": 0, "writeLease": "", "leaseMsLeft": 0, "leaseConfirmedBy": 0}},
+  "shards": {"version": 1, "hash": "563f1566", "slotsAssigned": 16384, "slotCount": 16384,
+             "conflict": false, "conflictDetail": "",
+             "ranges": [{"first": 0, "last": 8191, "owner": "18c308a5…"}]},
+  "migrations": [{"id": "9533566f52ca", "ranges": "0-99", "source": "18c308a5…", "target": "7a21870d…",
+                  "phase": "done", "keysTotal": 0, "keysCopied": 0, "bytesCopied": 0, "error": "",
+                  "startedUnixMs": 1797946140000, "finishedUnixMs": 1797946140100}],
+  "counters": {"forwarded": 0, "forwardFailures": 0, "crossSlot": 0, "staleRoutes": 0, "routingErrors": 0,
+               "heartbeatsSent": 184, "heartbeatFailures": 0, "busAuthFailures": 0, "busProtocolErrors": 0,
+               "fullSyncs": 1, "partialSyncs": 0, "promotions": 0, "demotions": 0, "ackTimeouts": 0,
+               "migrationsDone": 0, "migrationsFailed": 0, "keysMigrated": 0, "votesGranted": 0,
+               "votesRefused": 0, "leaseLosses": 0}
+}
+```
+
+Node ids are 40 hex digits (shortened here). `lastHeardMsAgo` is `-1` for a member never heard from; `lagMs` is `-1` when unknown. The cluster secret never appears. Administrative actions are not separate endpoints: the GUI sends the `CLUSTER` commands through `POST /api/command`, where the admin role is required for them.
+
 ## GET /api/stats
 
 Response from a server started with `MINIREDIS_MAX_MEMORY=4kb`, holding 27 keys, one of them with a TTL:
@@ -212,6 +251,7 @@ It does not include allocator bookkeeping, alignment padding or memory the heap 
 | --- | --- |
 | `404` | Unknown path: `{"error":"Not found.","status":"error"}` |
 | `405` | Known path with the wrong method, with an `Allow` header (e.g. `GET /api/command` → `Allow: POST, OPTIONS`): `{"error":"Method not allowed.","status":"error"}` |
+| `421` | The server listens on a loopback address and the request's `Host` names neither a loopback host (`localhost`, `127.x.x.x`, `[::1]`) nor the host of an allowed origin: a guard against DNS rebinding ([security.md](security.md#8-hardening-of-the-http-api)). Not applied when the server listens on another address. |
 | `500` | Unexpected server failure: `{"error":"Internal server error.","status":"error"}` |
 
 ## CORS

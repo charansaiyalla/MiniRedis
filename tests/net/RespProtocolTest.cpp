@@ -235,7 +235,28 @@ void declaredLengthIsNotPreallocated()
     // decoder hold (or count) memory it never received.
     RespRequestDecoder decoder;
     CHECK(decoder.append("*2\r\n$3\r\nSET\r\n$8000000\r\nabc"));
-    CHECK(decoder.bufferedBytes() < 64);
+    // 6 payload bytes received, plus the fixed bookkeeping cost of the two
+    // arguments; nothing for the 8 MB announced but not sent.
+    CHECK(decoder.bufferedBytes() < 128);
+}
+
+void tinyRequestsCountTowardBackpressure()
+{
+    // Requests without payload (*1\r\n$0\r\n\r\n) still hold memory: each is
+    // counted, so the server stops reading before they pile up unbounded.
+    RespRequestDecoder decoder;
+    std::string wire;
+    for (int i = 0; i < 1000; ++i) {
+        wire += "*1\r\n$0\r\n\r\n";
+    }
+    CHECK(decoder.append(wire));
+    CHECK(decoder.bufferedBytes() >= 1000 * 64);
+    std::size_t taken = 0;
+    while (decoder.next()) {
+        ++taken;
+    }
+    CHECK(taken == 1000);
+    CHECK(decoder.bufferedBytes() == 0);
 }
 
 // --- Reply decoding ------------------------------------------------------------
@@ -395,6 +416,7 @@ int main()
         {"requests before an error are kept", requestsBeforeAnErrorAreKept},
         {"request size limit is enforced", requestSizeLimitIsEnforced},
         {"declared length is not preallocated", declaredLengthIsNotPreallocated},
+        {"tiny requests count toward backpressure", tinyRequestsCountTowardBackpressure},
         {"decodes every reply type", decodesEveryReplyType},
         {"reply round trip with nesting and fragments", replyRoundTripWithNestingAndFragments},
         {"reply decoder enforces limits", replyDecoderEnforcesLimits},

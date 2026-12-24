@@ -90,9 +90,15 @@ The CLI, the line protocol and HTTP still return text. Internally the processor 
 | Server shutdown | `-ERR Server shutting down` | Closed |
 | A handler throws | `-ERR Internal error: <reason>` | The session continues |
 
+### Error codes
+
+Most errors start with `ERR`. Errors that have their own code in Redis are sent with that code and without `ERR`, so that clients can tell them apart: `NOAUTH`, `WRONGPASS`, `NOPERM` (security), and `CLUSTERDOWN`, `CROSSSLOT`, `TRYAGAIN`, `READONLY`, `NOREPLICAS`, `REPLICALAG`, `STALEMAP`, `MOVED` (cluster; see [cluster.md](cluster.md#cluster-commands) and [troubleshooting.md](troubleshooting.md#cluster)). For example `-CROSSSLOT Keys in request don't hash to the same shard …`.
+
 RESP has no "goodbye" frame, so the three server-initiated closes are sent as error replies. A client must expect the connection to close after them. The client library turns the close into a `ConnectionError`.
 
 The request limit counts actual bytes. The decoder never allocates a declared length in advance. A client that announces `$500000000` but sends 3 bytes holds 3 bytes of server memory, and a declared length over the limit is refused at once.
+
+Requests that are decoded but not yet executed (a pipeline waiting for its turn) count toward the connection's input buffer with their bytes **plus a fixed cost per request (64 bytes) and per argument (32 bytes)**, for the memory the decoded containers take. A stream of tiny requests (`*1\r\n$0\r\n\r\n`, 10 bytes each) therefore pauses reading from that connection once its queue is large, like a stream of large ones, instead of growing without bound.
 
 A client disconnecting mid-request is handled like the line protocol: complete requests run, an incomplete one is dropped, and other clients are unaffected.
 

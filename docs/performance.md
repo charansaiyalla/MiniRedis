@@ -12,6 +12,7 @@ This is a summary of the Phase 14 performance work. The numbers below come from 
 | [benchmark_results/comparison.md](benchmark_results/comparison.md) | Before/after results of the optimisations |
 | [benchmark_results/step3_5.md](benchmark_results/step3_5.md) | Cost of TTL, LRU and the engine lock; multithreaded throughput; memory per entry |
 | [benchmark_results/thread_pool_and_tcp.md](benchmark_results/thread_pool_and_tcp.md) | Thread pool overhead and scaling; TCP latency percentiles, throughput, saturation |
+| [benchmark_results/cluster.md](benchmark_results/cluster.md) | Single node vs cluster vs shards vs replicas; replication lag, initial sync, slot migration |
 
 All figures were measured on one machine: an Intel i5-13500H laptop with Windows 11, GCC 16.2 and a Release build (`-O3`). They show orders of magnitude and relative costs on that machine; other machines will give different absolute numbers.
 
@@ -197,3 +198,25 @@ The remaining I/O cost is mostly the per-prompt flush (one write per command). T
 - **Timer resolution.** 100 ns. Sub-nanosecond results (such as `size()`) mean "negligible", not a precise value.
 - **Process memory figures** include the benchmark's own data and allocator caching. They are coarse; requested bytes per entry are the precise figure.
 - **Not measured:** network latency of the HTTP server; the TCP server over a real network (only loopback, with clients on the same machine competing for the same cores); other compilers or operating systems. Multithreaded throughput of the engine was measured in Steps 3–5 ([step3_5.md](benchmark_results/step3_5.md)), and of the TCP server in [thread_pool_and_tcp.md](benchmark_results/thread_pool_and_tcp.md).
+
+## Cluster
+
+Measured with `miniredis_cluster_bench`: every node a separate process on loopback, clients on the same laptop, persistence off, median of three runs ([benchmark_results/cluster.md](benchmark_results/cluster.md), with environment, method, ranges and the full tables).
+
+| Workload (ops/s, median) | Single node | 1-node cluster | 3 shards, clients spread | Primary + replica, `min_replicas` 0 | `min_replicas` 1 |
+|---|---:|---:|---:|---:|---:|
+| SET 64 B, 1 client | 21,640 | 20,345 | 10,428 | 8,100 | 6,965 |
+| GET, 1 client | 22,419 | 20,189 | 10,602 | 14,619 | 17,956 |
+| SET 64 B, 8 clients | 55,757 | 46,196 | 27,108 | 28,381 | 16,145 |
+| GET, 8 clients | 53,422 | 42,897 | 27,094 | 39,510 | 41,617 |
+| SET pipelined ×100 | 645,528 | 377,474 | 22,321 | 355,596 | 9,938 |
+
+Other results: a replica stayed within a few hundred records of a primary taking about 30k writes/s; a new replica copied 24 MiB in 1.4 s and 312 MiB in 14.5 s (about 18–22 MiB/s); a slot migration moved about 50,000 small keys in 0.3–0.6 s and about 10,000 keys of 16 KiB in 1.8–3.9 s.
+
+Findings, all with measured evidence in the report:
+- Cluster mode with local slots costs little per request but more server CPU per command (pipelined: 377k vs 646k ops/s).
+- The replication log's CRC-32 was the main extra cost for large values. It was replaced by a table-sliced CRC-32, measured at 4.3–5.9× the throughput (also used by the AOF and snapshots).
+- Forwarding costs one extra round trip (p50 41 → about 100 µs), and forwarded pipelines run command by command (23k vs 646k ops/s): the largest gap, and the main candidate for future work.
+- Asynchronous replication costs about a quarter of single-client write throughput. Runs made minutes apart suggested far more (8.1k vs 21.6k ops/s), but alternating a 1-node cluster with a primary + replica under the same conditions gives 0.72–0.78 of the 1-node cluster's SET throughput, while GETs are unaffected. Three optimisations were measured; one was kept (fewer wake-ups), none gained more than the run-to-run spread, and a batching window was rejected ([details](benchmark_results/cluster.md#replication-overhead-alternating-runs)). `min_replicas 1` costs one replica round trip per write by design.
+- On one laptop, sharding does not add throughput: the nodes share the same cores. Multi-machine scaling was not measured.
+- The write lease (coordinated promotion) costs nothing measurable for request/response traffic: a node that is its own voter reaches 0.99–1.00 of a node without voters, alternating under the same conditions; pipelined writes 0.96 (range 0.87–1.05). A regression check after the final changes (cluster benchmark rows and an A/B run of the RESP benchmark against the last committed version) found no slowdown beyond the spread ([details](benchmark_results/cluster.md#write-lease-overhead-alternating-runs)).

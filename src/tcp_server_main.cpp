@@ -22,9 +22,11 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
+#include "cluster/ClusterNode.hpp"
 #include "config/Config.hpp"
 #include "log/Logger.hpp"
 #include "metrics/Metrics.hpp"
@@ -80,6 +82,17 @@ int main(int argc, char** argv)
         // the stored data is recovered here, before any client connects.
         miniredis::server::MiniRedisService service(settings.maxMemoryBytes, settings.persistence);
         service.metrics().setEnabled(settings.metricsEnabled);
+        // The cluster node (docs/cluster.md) routes commands and gates
+        // writes, so it starts before any client can connect, and stops
+        // after the client servers.
+        std::unique_ptr<miniredis::cluster::ClusterNode> cluster;
+        std::vector<miniredis::metrics::Registration> clusterMetrics;
+        if (settings.cluster.enabled) {
+            cluster = std::make_unique<miniredis::cluster::ClusterNode>(settings.cluster, service,
+                                                                        settings.persistence.enabled);
+            cluster->start();
+            clusterMetrics = cluster->registerMetrics(service.metrics());
+        }
         miniredis::net::TcpServer server(miniredis::net::serviceLineHandler(service, &security), settings.tcp);
         const std::uint16_t port = server.start();
         // Collected even without an HTTP server to serve them: kept for a
@@ -87,29 +100,38 @@ int main(int argc, char** argv)
         auto lineMetrics = miniredis::net::registerServerMetrics(service.metrics(), server, "line");
         std::unique_ptr<miniredis::net::TcpServer> respServer;
         std::vector<miniredis::metrics::Registration> respMetrics;
+        // The banner is printed in one piece (log::print): cluster threads
+        // are already logging, and tools read these lines (docs/cluster.md).
+        std::ostringstream banner;
         if (settings.respEnabled) {
             respServer = std::make_unique<miniredis::net::TcpServer>(
                 miniredis::net::makeRespProtocol(settings.resp.maxRequestBytes),
                 miniredis::net::respServiceHandler(service, &security), settings.resp);
             const std::uint16_t respPort = respServer->start();
             respMetrics = miniredis::net::registerServerMetrics(service.metrics(), *respServer, "resp");
-            std::cout << "MiniRedisTcpServer: RESP on " << settings.resp.host << ':' << respPort
-                      << " (connect with: MiniRedisClient " << settings.resp.host << ' ' << respPort << ")\n";
+            banner << "MiniRedisTcpServer: RESP on " << settings.resp.host << ':' << respPort
+                   << " (connect with: MiniRedisClient " << settings.resp.host << ' ' << respPort << ")\n";
+        }
+        if (cluster) {
+            cluster->setClientAddress(settings.resp.host, respServer ? respServer->port() : 0, port, 0);
+            banner << "Cluster '" << settings.cluster.name << "': node " << cluster->id() << ", bus "
+                   << settings.cluster.bindHost << ':' << cluster->busPort() << '\n';
         }
 
         const auto& tcp = server.config();
-        std::cout << "MiniRedisTcpServer listening on " << tcp.host << ':' << port << " (" << server.workerCount()
-                  << " worker threads, at most " << tcp.maxConnections << " connections)\n"
-                  << "Line protocol: connect with MiniRedisClient --line " << tcp.host << ' ' << port << '\n'
-                  << "Memory limit: "
-                  << (settings.maxMemoryBytes ? std::to_string(*settings.maxMemoryBytes) + " bytes"
-                                              : std::string("none"))
-                  << '\n'
-                  << miniredis::persistence::describePersistence(settings.persistence) << '\n'
-                  << (security.enabled() ? "Authentication: on (users in " + settings.security.usersFile.string() + ")"
-                                         : std::string("Authentication: off (every client has full access; "
-                                                       "MINIREDIS_AUTH=on requires a login)"))
-                  << "\nPress Ctrl+C to stop." << std::endl;
+        banner << "MiniRedisTcpServer listening on " << tcp.host << ':' << port << " (" << server.workerCount()
+               << " worker threads, at most " << tcp.maxConnections << " connections)\n"
+               << "Line protocol: connect with MiniRedisClient --line " << tcp.host << ' ' << port << '\n'
+               << "Memory limit: "
+               << (settings.maxMemoryBytes ? std::to_string(*settings.maxMemoryBytes) + " bytes"
+                                           : std::string("none"))
+               << '\n'
+               << miniredis::persistence::describePersistence(settings.persistence) << '\n'
+               << (security.enabled() ? "Authentication: on (users in " + settings.security.usersFile.string() + ")"
+                                      : std::string("Authentication: off (every client has full access; "
+                                                    "MINIREDIS_AUTH=on requires a login)"))
+               << "\nPress Ctrl+C to stop.\n";
+        miniredis::log::print(banner.str());
         miniredis::log::info("main", "MiniRedisTcpServer started");
 
         // Reloadable settings: logging and the memory limit.
@@ -132,14 +154,22 @@ int main(int argc, char** argv)
             miniredis::log::error("main", "A TCP server stopped unexpectedly; shutting down");
             exitCode = 1;
         }
-        std::cout << "Stopping..." << std::endl;
+        miniredis::log::print("Stopping...\n");
         respMetrics.clear(); // before respServer goes
         if (respServer) {
             respServer->stop();
         }
         server.stop();
+        clusterMetrics.clear();
+        if (cluster) {
+            cluster->stop();
+        }
         // No client can send a write any more: final snapshot and flush.
         service.closePersistence();
+        if (cluster) {
+            // The data on disk now matches the replication position.
+            cluster->markCleanShutdown();
+        }
         // `service` (and its expiry worker) is destroyed at the end of this
         // block, after both servers have stopped and joined their threads.
     } catch (const std::exception& error) {

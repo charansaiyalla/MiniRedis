@@ -46,3 +46,9 @@ CTestTestfile.cmake
 
 # Extra build folders, e.g. build-release for benchmarks
 build-*/
+
+# Secrets for deploy/docker-compose.cluster.yml (copy of .env.example)
+deploy/.env
+
+# TypeScript incremental build info (tsc -b)
+*.tsbuildinfo

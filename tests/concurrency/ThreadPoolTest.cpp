@@ -469,6 +469,31 @@ void workerCleanupAndJoining()
     CHECK(g_exitedWorkers.load() == static_cast<int>(kWorkers));
 }
 
+// Threads started after the workers have finished may get a finished
+// worker's thread id (Linux reuses them at once). They are not the pool's
+// workers, so their shutdown() is not refused (it found a real bug: the
+// check once compared stored worker ids, and a reused id made a later
+// shutdown() throw in a plain thread, which ended the process).
+void shutdownFromThreadsThatReuseWorkerIds()
+{
+    for (int round = 0; round < 20; ++round) {
+        ThreadPool pool(4);
+        pool.shutdown();
+        std::atomic<int> refused{0};
+        for (int i = 0; i < 20; ++i) {
+            std::thread caller([&pool, &refused] {
+                try {
+                    pool.shutdown();
+                } catch (const std::logic_error&) {
+                    refused.fetch_add(1);
+                }
+            });
+            caller.join();
+        }
+        CHECK(refused.load() == 0);
+    }
+}
+
 void shutdownFromOwnTaskIsRefused()
 {
     ThreadPool pool(1);
@@ -504,6 +529,7 @@ int main()
         {"bounded queue and backpressure", boundedQueueBackpressure},
         {"workers are joined on destruction", workerCleanupAndJoining},
         {"shutdown from a task is refused", shutdownFromOwnTaskIsRefused},
+        {"shutdown from threads that reuse worker ids", shutdownFromThreadsThatReuseWorkerIds},
     };
 
     std::size_t failedTests = 0;

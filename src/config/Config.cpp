@@ -126,6 +126,58 @@ constexpr SettingInfo kSettings[] = {
      "Seconds a user name or address is locked out after too many failures (1 to 86400)", kServers, false},
     {"MINIREDIS_SESSION_TIMEOUT", "security.session_timeout", "--session-timeout", "1800",
      "Seconds of inactivity after which a browser session ends (60 to 86400)", kHttp, false},
+    // Cluster (docs/cluster.md)
+    {"MINIREDIS_CLUSTER", "cluster.enabled", "--cluster", "off",
+     "Join a cluster: membership, replication and sharding over the cluster bus (on/off)", kServers, false},
+    {"MINIREDIS_CLUSTER_NAME", "cluster.name", "--cluster-name", "miniredis",
+     "Name every node of the cluster shares; nodes of other clusters are refused", kServers, false},
+    {"MINIREDIS_NODE_ID", "cluster.node_id", "--node-id", "(generated once)",
+     "Fixed 40-hex-digit node id; by default generated at the first start and kept in the cluster directory",
+     kServers, false},
+    {"MINIREDIS_CLUSTER_HOST", "cluster.host", "--cluster-host", "127.0.0.1",
+     "Address of the cluster bus (internal traffic only; keep it on a private network)", kServers, false},
+    {"MINIREDIS_CLUSTER_PORT", "cluster.port", "--cluster-port", "16381", "Port of the cluster bus", kServers,
+     false},
+    {"MINIREDIS_CLUSTER_ADVERTISE", "cluster.advertise", "--cluster-advertise", "(cluster host:port)",
+     "host:port other nodes use to reach this node's cluster bus (e.g. behind NAT or in containers)", kServers,
+     false},
+    {"MINIREDIS_CLUSTER_PEERS", "cluster.peers", "--cluster-peers", "(none)",
+     "Comma-separated cluster bus addresses of nodes to contact at start-up", kServers, false},
+    {"MINIREDIS_CLUSTER_SECRET", "cluster.secret", "", "(none)",
+     "Shared secret every node proves it knows (HMAC-SHA-256 handshake); 16+ characters, required", kServers,
+     false, true},
+    {"MINIREDIS_CLUSTER_DIR", "cluster.dir", "--cluster-dir", "(data_dir)/cluster",
+     "Directory for the node id, epoch, shard map and migration state", kServers, false},
+    {"MINIREDIS_CLUSTER_CONNECT_TIMEOUT", "cluster.connect_timeout", "--cluster-connect-timeout", "2000",
+     "Milliseconds to wait for a cluster bus connection (50 to 60000)", kServers, false},
+    {"MINIREDIS_CLUSTER_REQUEST_TIMEOUT", "cluster.request_timeout", "--cluster-request-timeout", "5000",
+     "Milliseconds to wait for a cluster bus reply (100 to 300000)", kServers, false},
+    {"MINIREDIS_CLUSTER_HEARTBEAT", "cluster.heartbeat", "--cluster-heartbeat", "1000",
+     "Milliseconds between heartbeats to each node (50 to 60000)", kServers, false},
+    {"MINIREDIS_CLUSTER_FAILURE_TIMEOUT", "cluster.failure_timeout", "--cluster-failure-timeout", "5000",
+     "Milliseconds without a heartbeat before a node is suspected unreachable (at least 2 heartbeats)", kServers,
+     false},
+    {"MINIREDIS_CLUSTER_ROLE", "replication.role", "--cluster-role", "primary",
+     "Role at the first start: primary or replica (later changed only by CLUSTER PROMOTE)", kServers, false},
+    {"MINIREDIS_REPLICA_OF", "replication.replica_of", "--replica-of", "(none)",
+     "A replica's primary: its cluster bus address host:port", kServers, false},
+    {"MINIREDIS_REPL_BACKLOG", "replication.backlog", "--repl-backlog", "16mb",
+     "Replication history kept in memory for replicas that reconnect (64kb to 4gb)", kServers, false},
+    {"MINIREDIS_MIN_REPLICAS", "replication.min_replicas", "--min-replicas", "0",
+     "Replicas that must acknowledge a write before it is reported successful (0 = none)", kServers, false},
+    {"MINIREDIS_REPLICA_ACK_TIMEOUT", "replication.ack_timeout", "--replica-ack-timeout", "1000",
+     "Milliseconds a write waits for min_replicas acknowledgements (10 to 60000)", kServers, false},
+    {"MINIREDIS_REPLICA_READS", "replication.replica_reads", "--replica-reads", "synced",
+     "Reads on a replica: deny, synced (only while in sync) or any (possibly stale)", kServers, false},
+    {"MINIREDIS_REPLICA_MAX_LAG", "replication.max_lag", "--replica-max-lag", "5000",
+     "Milliseconds a replica may be behind and still count as in sync (100 to 3600000)", kServers, false},
+    {"MINIREDIS_CLUSTER_VOTERS", "replication.voters", "--cluster-voters", "(none)",
+     "Comma-separated node ids whose majority decides promotions and grants write leases; the same list on "
+     "every node (none: CLUSTER PROMOTE needs UNCOORDINATED)",
+     kServers, false},
+    {"MINIREDIS_CLUSTER_LEASE", "replication.lease", "--cluster-lease", "3000",
+     "Milliseconds a primary's write lease lasts once a majority of voters renewed it (100 to 600000)", kServers,
+     false},
 };
 
 std::string trim(std::string_view text)
@@ -726,6 +778,16 @@ ValidationResult ConfigValidator::validate(Program program, const RawConfig& raw
         }
     }
 
+    // Cluster.
+    if (program != Program::Cli) {
+        auto cluster = miniredis::cluster::clusterConfigFromLookup(raw.lookupFunction(),
+                                                                   config.persistence.dataDirectory);
+        for (auto& problem : cluster.errors) {
+            fail(std::move(problem));
+        }
+        config.cluster = std::move(cluster.config);
+    }
+
     // Combinations: two servers of this program on one port.
     if (program != Program::Cli && errors.empty()) {
         struct Listener {
@@ -743,6 +805,10 @@ ValidationResult ConfigValidator::validate(Program program, const RawConfig& raw
         }
         if (program == Program::HttpServer) {
             listeners.push_back({"HTTP", "PORT", config.http.host, config.http.port});
+        }
+        if (config.cluster.enabled) {
+            listeners.push_back(
+                {"cluster bus", "MINIREDIS_CLUSTER_PORT", config.cluster.bindHost, config.cluster.port});
         }
         for (std::size_t i = 0; i < listeners.size(); ++i) {
             for (std::size_t j = i + 1; j < listeners.size(); ++j) {
@@ -770,6 +836,12 @@ ValidationResult ConfigValidator::validate(Program program, const RawConfig& raw
                 config.log.file->has_parent_path() ? config.log.file->parent_path() : fs::path(".");
             if (std::string problem = checkWritableDirectory(parent, "log directory"); !problem.empty()) {
                 fail("MINIREDIS_LOG_FILE: " + problem);
+            }
+        }
+        if (config.cluster.enabled) {
+            if (std::string problem = checkWritableDirectory(config.cluster.dataDirectory, "cluster directory");
+                !problem.empty()) {
+                fail("MINIREDIS_CLUSTER_DIR: " + problem);
             }
         }
         if (config.security.enabled) {
@@ -809,8 +881,40 @@ ValidationResult ConfigValidator::validate(Program program, const RawConfig& raw
                                list + "): anyone who can reach them has full access");
         }
     }
+    if (config.cluster.enabled && config.cluster.bindHost != "127.0.0.1" && config.cluster.bindHost != "localhost" &&
+        config.cluster.bindHost != "::1") {
+        warnings.push_back("the cluster bus listens on " + config.cluster.bindHost +
+                           ": its traffic (replicated data included) is authenticated but not encrypted; keep it "
+                           "on a private network");
+    }
     return {std::move(config), {}, std::move(warnings)};
 }
+
+namespace {
+
+// A setting's value for display (GET /api/info, --print-config): control
+// and non-ASCII bytes are escaped as in log text, but backslashes are kept,
+// so Windows paths read as they were written. Exact: in printable()'s
+// output a backslash only starts an escape, so each "\x5c" is one escaped
+// backslash.
+std::string displayValue(std::string_view value)
+{
+    const std::string escaped = miniredis::log::printable(value, 200);
+    std::string out;
+    out.reserve(escaped.size());
+    for (std::size_t i = 0; i < escaped.size();) {
+        if (escaped.compare(i, 4, "\\x5c") == 0) {
+            out += '\\';
+            i += 4;
+        } else {
+            out += escaped[i];
+            ++i;
+        }
+    }
+    return out;
+}
+
+} // namespace
 
 std::vector<SettingView> settingViews(const Config& config)
 {
@@ -827,7 +931,7 @@ std::vector<SettingView> settingViews(const Config& config)
         if (setting.secret && value != nullptr) {
             view.value = "***";
         }
-        view.value = miniredis::log::printable(view.value, 200);
+        view.value = displayValue(view.value);
         view.source = value != nullptr ? describeOrigin(*value) : std::string("default");
         view.description = std::string(setting.description);
         view.reloadable = setting.reloadable;
@@ -853,7 +957,7 @@ std::string describe(const Config& config)
         if (setting.secret && value != nullptr) {
             shown = "***";
         }
-        out << setting.fileKey << " = " << miniredis::log::printable(shown, 200) << "    # "
+        out << setting.fileKey << " = " << displayValue(shown) << "    # "
             << (value != nullptr ? describeOrigin(*value) : std::string("default"))
             << (setting.reloadable ? ", reloadable" : "") << '\n';
     }

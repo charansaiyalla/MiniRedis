@@ -1086,3 +1086,28 @@ button {
     padding: 20px 16px 32px;
   }
 }
+
+/* Cluster page: a slot share meter (one accent colour; the owner is named
+   in the same row, so the meter never carries identity). */
+.share {
+  display: inline-block;
+  width: 120px;
+  height: 6px;
+  margin-right: 8px;
+  vertical-align: middle;
+  background: var(--surface);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.share__fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 3px;
+}
+
+pre.form-ok,
+pre.form-error {
+  white-space: pre-wrap;
+  font-family: var(--mono);
+}

@@ -42,6 +42,8 @@ constexpr std::array kCommands{
     CommandInfo{"PING", T::PING, R::None, "PING", "Reply PONG if the database is responding."},
     CommandInfo{"INFO", T::INFO, R::None, "INFO", "Show basic database information."},
     CommandInfo{"COMMANDS", T::COMMANDS, R::None, "COMMANDS", "List all commands with their syntax."},
+    CommandInfo{"CLUSTER", T::CLUSTER, R::Subcommand, "CLUSTER subcommand [arg ...]",
+                "Cluster status and administration; CLUSTER HELP lists the subcommands."},
     CommandInfo{"HELP", T::HELP, R::None, "HELP", "Show this help message."},
     CommandInfo{"QUIT", T::QUIT, R::None, "QUIT", "End this session."},
     CommandInfo{"EXIT", T::EXIT, R::None, "EXIT", "Quit MiniRedis."},
@@ -105,6 +107,8 @@ std::string describeArgumentMismatch(ArgumentRule rule, std::size_t count)
         return count >= 1 ? "" : "at least 1";
     case ArgumentRule::KeyValuePairs:
         return (count >= 2 && count % 2 == 0) ? "" : "an even number, at least 2";
+    case ArgumentRule::Subcommand:
+        return count >= 1 ? "" : "at least 1";
     }
     return "a valid number";
 }
@@ -113,6 +117,7 @@ bool isKeyPosition(ArgumentRule rule, std::size_t position)
 {
     switch (rule) {
     case ArgumentRule::None:
+    case ArgumentRule::Subcommand:
         return false;
     case ArgumentRule::Key:
     case ArgumentRule::KeyAndValue:

@@ -1,11 +1,11 @@
-import { useCallback } from 'react';
+import { useCallback, useState } from 'react';
 
-import type { ApiClient } from '../api/client.ts';
+import { ApiError, type ApiClient } from '../api/client.ts';
 import { usePolling } from '../hooks/usePolling.ts';
 import { formatBytes, formatCount, formatMicros, formatPercent } from '../lib/format.ts';
 import { metricValue } from '../lib/metrics.ts';
 import { Freshness } from './Freshness.tsx';
-import { DisconnectedNotice } from './Notice.tsx';
+import { DisconnectedNotice, RequestErrorNotice } from './Notice.tsx';
 import { StatCard } from './StatCard.tsx';
 
 interface DashboardProps {
@@ -24,12 +24,21 @@ export function Dashboard(props: DashboardProps) {
   const { client, connected, dataVersion, intervalMs, paused, canWrite, onOpenConsole, onOpenMonitoring, onRequestFailed } =
     props;
   const fetchStats = useCallback(() => client.stats(), [client]);
-  const fetchMetrics = useCallback(() => client.metrics(), [client]);
+  // Optional: absent (404) when the server runs with MINIREDIS_METRICS=off;
+  // then it is not asked again until the page is opened again.
+  const [metricsOff, setMetricsOff] = useState(false);
+  const fetchMetrics = useCallback(async () => {
+    try {
+      return await client.metrics();
+    } catch (error) {
+      if (error instanceof ApiError && error.httpStatus === 404) setMetricsOff(true);
+      throw error;
+    }
+  }, [client]);
   // Polled so the numbers follow changes made from other tabs or clients.
   const options = { enabled: connected, intervalMs, paused, version: dataVersion, onError: onRequestFailed };
   const stats = usePolling(fetchStats, options);
-  // Optional: absent when the server runs with MINIREDIS_METRICS=off.
-  const metrics = usePolling(fetchMetrics, { ...options, onError: undefined });
+  const metrics = usePolling(fetchMetrics, { ...options, enabled: connected && !metricsOff, onError: undefined });
   const data = stats.data;
   const reading = metrics.error === undefined ? metrics.data : undefined;
 
@@ -54,7 +63,7 @@ export function Dashboard(props: DashboardProps) {
       </div>
 
       {!connected && <DisconnectedNotice apiUrl={client.baseUrl} />}
-      {connected && stats.error !== undefined && <DisconnectedNotice apiUrl={client.baseUrl} detail={stats.error} />}
+      {connected && stats.error !== undefined && <RequestErrorNotice detail={stats.error} hasData={stats.data !== undefined} />}
       {connected && data === undefined && stats.error === undefined && <p className="muted">Loading…</p>}
 
       {data !== undefined && (

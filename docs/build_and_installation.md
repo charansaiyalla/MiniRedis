@@ -1,6 +1,6 @@
 # Build and installation
 
-MiniRedis is built with CMake. The commands below were verified on Windows 11 with the MSYS2 MinGW-w64 toolchain, using GCC 16.2.0, CMake 4.4.1, Ninja 1.13.2 and Git 2.50. The project uses only standard C++20 and the standard library, so other C++20 compilers and platforms should work. Only the Windows/GCC workflow has been tested, however.
+MiniRedis is built with CMake. The commands below were verified on Windows 11 with the MSYS2 MinGW-w64 toolchain, using GCC 16.2.0, CMake 4.4.1, Ninja 1.13.2 and Git 2.50. The project uses standard C++20, the standard library and libsodium, so other C++20 compilers and platforms should work. Two workflows have been tested: Windows with MSYS2 GCC, and Linux in an `ubuntu:24.04` container (GCC 13.2) with the steps below, which are the ones the `Dockerfile` runs ([testing.md](testing.md#linux-and-docker)).
 
 There is no install step: the build produces executables that you run from the build directory.
 
@@ -19,7 +19,7 @@ libsodium is the only required third-party library. The tests and benchmarks nee
 **Windows (MSYS2).** Install MSYS2, then in an MSYS2 terminal:
 
 ```
-pacman -S mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja
+pacman -S mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-libsodium
 ```
 
 Add `C:\msys64\mingw64\bin` to your `PATH`, so that `g++`, `cmake` and `ninja` are found and the built programs can load the GCC runtime DLLs. For the current PowerShell session only:
@@ -35,6 +35,21 @@ g++ --version
 cmake --version
 ninja --version
 ```
+
+**Linux (Debian/Ubuntu; tested in an Ubuntu 24.04 container).** The same packages the `Dockerfile` installs:
+
+```bash
+sudo apt-get install -y g++ cmake ninja-build git libsodium-dev
+git clone https://github.com/charansaiyalla/MiniRedis.git && cd MiniRedis
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build
+ctest --test-dir build --output-on-failure
+./build/MiniRedisTcpServer            # Ctrl+C stops it gracefully
+```
+
+GCC 11 or newer (Ubuntu 22.04+) is needed for C++20. The POSIX code paths (sockets, signals, `fsync`, file locks, process control in the tests) were built and every test passed on Linux, including the E2E transcript tests, the multi-process cluster tests, and ThreadSanitizer and AddressSanitizer builds ([testing.md](testing.md#linux-and-docker)).
+
+**Docker.** `docker build -t miniredis:local .` builds the image (the build runs the tests); see [deployment.md](deployment.md) for a single container and for the three-node Compose cluster. Both were run with Docker Desktop. Compiling uses 4 jobs (`--build-arg BUILD_JOBS=8` for more on a builder with more memory).
 
 ## Getting the source
 
@@ -187,7 +202,7 @@ About the two libraries:
 - Configuring with the option downloads [cpp-httplib](https://github.com/yhirose/cpp-httplib) 0.72.0 and [nlohmann/json](https://github.com/nlohmann/json) 3.12.0 into `build-server/_deps/`. Each file is checked against a pinned SHA-256 hash. The pins are in `cmake/MiniRedisServerDependencies.cmake`. For an offline build, place the two files at the paths named there.
 - Both are compiled as system headers, so the project's strict warning flags apply only to MiniRedis code.
 - cpp-httplib's README lists MinGW as "neither supported nor tested". With MinGW-w64 GCC 16.2, the project builds it with `_WIN32_WINNT=0x0A00` (Windows 10 APIs), `NOGDI`, `WIN32_LEAN_AND_MEAN` and `NOMINMAX`, and links `ws2_32`. `NOGDI` is needed because the Windows GDI header defines an `ERROR` macro that would clash with `CommandStatus::ERROR`. All API tests pass with this setup.
-- On Linux, the Dockerfile builds the server with Ubuntu 24.04's GCC. That build has not been run on the development machine, where Docker was unavailable.
+- On Linux, the Dockerfile builds the server with Ubuntu 24.04's GCC 13.2; that build and its tests pass (run with Docker Desktop on the development machine).
 
 ### Frontend: web/
 

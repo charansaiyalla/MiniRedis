@@ -126,6 +126,59 @@ Opened open([[maybe_unused]] const fs::path& directory, PersistenceConfig config
 
 // --- Format --------------------------------------------------------------
 
+// The table-sliced CRC-32 must equal the textbook bytewise one for every
+// length, alignment and split (records are checksummed incrementally).
+void crc32MatchesTheStandard()
+{
+    using miniredis::persistence::crc32;
+    // Published CRC-32 (IEEE 802.3, reflected, as in zlib) test vectors.
+    CHECK(crc32("123456789") == 0xCBF43926U); // the standard check value
+    CHECK(crc32("") == 0U);
+    CHECK(crc32("a") == 0xE8B7BE43U);
+    CHECK(crc32("abc") == 0x352441C2U);
+    CHECK(crc32("The quick brown fox jumps over the lazy dog") == 0x414FA339U);
+    CHECK(crc32(std::string(32, '\0')) == 0x190A55ADU);
+    CHECK(crc32(std::string(32, '\xff')) == 0xFF6CAB0BU);
+    // Binary input: NUL bytes, CR/LF and high bytes are data like any other.
+    CHECK(crc32(std::string("\x00\x01\x02\x00\xff\x00\x80\x00\r\n\x00", 11)) == 0x7B54732FU);
+    // A large input (1 MiB + 3, so the 8-byte loop and the tail both run),
+    // in one call and in uneven pieces. Expected value from zlib.
+    std::string large((1U << 20U) + 3U, '\0');
+    for (std::size_t i = 0; i < large.size(); ++i) {
+        large[i] = static_cast<char>((i * 131 + 7) & 0xFF);
+    }
+    CHECK(crc32(large) == 0x46931F05U);
+    std::uint32_t running = 0;
+    for (std::size_t at = 0, piece = 1; at < large.size(); at += piece, piece = piece * 3 % 4093 + 1) {
+        running = crc32(std::string_view(large).substr(at, piece), running);
+    }
+    CHECK(running == 0x46931F05U);
+    const auto reference = [](std::string_view data, std::uint32_t previous) {
+        std::uint32_t c = previous ^ 0xFFFFFFFFU;
+        for (const char ch : data) {
+            c ^= static_cast<unsigned char>(ch);
+            for (int bit = 0; bit < 8; ++bit) {
+                c = (c & 1U) != 0 ? 0xEDB88320U ^ (c >> 1) : c >> 1;
+            }
+        }
+        return c ^ 0xFFFFFFFFU;
+    };
+    std::string data;
+    for (int i = 0; i < 300; ++i) {
+        data.push_back(static_cast<char>((i * 131 + 7) & 0xFF));
+    }
+    bool same = true;
+    for (std::size_t offset = 0; offset < 8; ++offset) {
+        for (std::size_t length = 0; offset + length <= data.size(); length += 7) {
+            const std::string_view part(data.data() + offset, length);
+            same = same && crc32(part) == reference(part, 0);
+            const std::size_t split = length / 3;
+            same = same && crc32(part.substr(split), crc32(part.substr(0, split))) == reference(part, 0);
+        }
+    }
+    CHECK(same);
+}
+
 void aofRecordsRoundTripBinarySafe()
 {
     const std::string binaryKey("k\0\r\n\xff", 5);
@@ -677,6 +730,37 @@ void alwaysPolicyAcknowledgesOnlySyncedWrites()
     CHECK(run(processor, "SET late 1").status == miniredis::processor::CommandStatus::ERROR);
 }
 
+// syncAll forces every journaled write to disk now, whatever the policy (a
+// migration target calls it before it confirms imported keys), and reports
+// a failed or closed persistence instead of pretending.
+void syncAllMakesEverythingDurableNow()
+{
+    for (const FsyncPolicy policy : {FsyncPolicy::No, FsyncPolicy::EverySecond}) {
+        const fs::path directory = freshDirectory("sync_all");
+        StorageEngine engine;
+        PersistenceConfig config = configFor(directory, policy);
+        config.snapshotOnShutdown = false;
+        auto manager = std::make_unique<PersistenceManager>(config);
+        (void)manager->recover(engine, std::nullopt);
+        CHECK(manager->syncAll().has_value()); // not started yet
+        manager->start(engine);
+        CHECK(!manager->syncAll()); // nothing to sync
+        for (int i = 0; i < 50; ++i) {
+            engine.set("k" + std::to_string(i), "v");
+        }
+        const std::uint64_t last = manager->status().lastSequence;
+        CHECK(last == 50);
+        CHECK(!manager->syncAll());
+        CHECK(manager->status().syncedSequence >= last);
+        injectWriteFailureAfter(0);
+        engine.set("broken", "v");
+        CHECK(manager->syncAll().has_value()); // the write failed: not durable
+        injectWriteFailureAfter(-1);
+        manager->stop();
+        CHECK(manager->syncAll().has_value()); // closed
+    }
+}
+
 void configurationFromEnvironment()
 {
     const auto parse = [](std::map<std::string, std::string> values) {
@@ -870,6 +954,7 @@ void httpAndTcpShareTheDurableData()
 int main()
 {
     miniredis::testing::TestList tests = {
+        {"CRC-32 matches the standard", crc32MatchesTheStandard},
         {"AOF records round-trip, binary-safe", aofRecordsRoundTripBinarySafe},
         {"every truncation of the last record is a torn tail", everyTruncationOfTheLastRecordIsATornTail},
         {"damaged records are detected", damagedRecordsAreDetected},
@@ -890,6 +975,7 @@ int main()
         {"data directory is locked", directoryIsLocked},
         {"disk full refuses writes but keeps reads", diskFullRefusesWritesButKeepsReads},
         {"always policy acknowledges only synced writes", alwaysPolicyAcknowledgesOnlySyncedWrites},
+        {"syncAll makes everything durable now", syncAllMakesEverythingDurableNow},
         {"configuration from the environment", configurationFromEnvironment},
         {"TCP server writes survive a kill", tcpServerWritesSurviveAKill},
         {"CLI writes survive a restart", cliWritesSurviveARestart},

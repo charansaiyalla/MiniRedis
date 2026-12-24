@@ -28,7 +28,7 @@ data_bytes:68
 estimated_memory_bytes:<<number>>
 max_memory_bytes:0
 eviction_policy:lru
-commands:21
+commands:22
 miniredis> SET key value [EX seconds]
 GET key
 DELETE key
@@ -47,6 +47,7 @@ FLUSHDB
 PING
 INFO
 COMMANDS
+CLUSTER subcommand [arg ...]
 HELP
 QUIT
 EXIT

@@ -358,6 +358,8 @@ Against the real server over RESP:
 - **Device trust.** A flush is only as durable as the device makes it.
   Consumer disks with volatile write caches can still lose synced data on a
   power cut.
-- **Not tested here: the Linux code paths.** The POSIX paths (`fsync` of
-  the directory, `flock`) are written but have not been run in this
-  environment. Docker was not available.
+- **Linux code paths: tested in a container.** The POSIX paths (`fsync` of
+  the directory, `flock`) passed every persistence test in an Ubuntu 24.04
+  container, but on a RAM disk (tmpfs), where `fsync` proves nothing about
+  durability; the Compose cluster's kill-and-recover run used a named volume
+  on the Docker VM's disk ([testing.md](testing.md#linux-and-docker)).

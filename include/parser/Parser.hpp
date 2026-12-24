@@ -31,6 +31,7 @@ enum class CommandType {
     EXPIRE,
     TTL,
     PERSIST,
+    CLUSTER,
 };
 
 // A syntactically valid command. arguments holds exactly the operands the

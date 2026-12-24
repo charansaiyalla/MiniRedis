@@ -2,7 +2,7 @@
 
 MiniRedis reads one command per line and writes one reply per command. All output strings below are copied from the source code (`src/parser/CommandTable.cpp`, `src/parser/Parser.cpp`, `src/processor/CommandProcessor.cpp`, `src/cli/CLI.cpp`), and they are checked by the unit and end-to-end tests.
 
-There are 21 commands:
+There are 22 commands:
 
 | Group | Commands |
 |---|---|
@@ -13,6 +13,7 @@ There are 21 commands:
 | Whole database | [SIZE](#size), [DBSIZE](#dbsize), [CLEAR](#clear), [FLUSHDB](#flushdb) |
 | Information | [PING](#ping), [INFO](#info), [COMMANDS](#commands), [HELP](#help) |
 | Session | [QUIT](#quit), [EXIT](#exit) |
+| Cluster | [CLUSTER](#cluster) |
 
 The names follow Redis, but replies are MiniRedis's own plain-text format, not the Redis protocol.
 
@@ -550,6 +551,25 @@ Through the HTTP API and over TCP, `EXIT` behaves like `QUIT`: it ends only the 
 ```
 miniredis> EXIT
 Exiting MiniRedis.
+```
+
+---
+
+## CLUSTER
+
+**Syntax:** `CLUSTER subcommand [arg ...]`
+
+Cluster status and administration. The subcommands (`INFO`, `NODES`, `HEALTH`, `MYID`, `REPLICATION`, `SHARDS`, `KEYSLOT`, `ROUTING`, `MIGRATIONS`, `SETUP`, `MIGRATE`, `REBALANCE`, `PROMOTE`, `UNFENCE`, `FORGET`, `HELP`) are answered by a server running with `MINIREDIS_CLUSTER=on` and are described in [cluster.md](cluster.md#cluster-commands), [replication.md](replication.md) and [sharding.md](sharding.md). With authentication on, the read-only subcommands need read access and the administrative ones (`SETUP`, `MIGRATE`, `REBALANCE`, `PROMOTE`, `UNFENCE`, `FORGET`) the `admin` role.
+
+Without clustering (the CLI, or a server with clustering off), `CLUSTER INFO` answers `cluster_enabled:0`, like a standalone Redis server, and every other subcommand is refused:
+
+```
+miniredis> CLUSTER INFO
+cluster_enabled:0
+miniredis> CLUSTER NODES
+Error: This instance has cluster support disabled.
+miniredis> CLUSTER
+Error: Wrong number of arguments for CLUSTER: expected at least 1, got 0. Usage: CLUSTER subcommand [arg ...]
 ```
 
 ---

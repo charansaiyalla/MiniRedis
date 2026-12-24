@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <exception>
 #include <iostream>
@@ -9,6 +10,8 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -121,16 +124,20 @@ miniredis::security::ClientSession& clientSession(ConnectionContext& context)
     return *std::any_cast<miniredis::security::ClientSession>(&context.state);
 }
 
+// Splits on exactly the characters the parser treats as whitespace
+// (std::isspace: space, \t, \n, \v, \f, \r), so the access check sees the
+// same command name the parser will run.
 std::vector<std::string> splitWords(const std::string& line)
 {
+    const auto space = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
     std::vector<std::string> words;
     std::size_t i = 0;
     while (i < line.size()) {
-        while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) {
+        while (i < line.size() && space(line[i])) {
             ++i;
         }
         const std::size_t start = i;
-        while (i < line.size() && line[i] != ' ' && line[i] != '\t') {
+        while (i < line.size() && !space(line[i])) {
             ++i;
         }
         if (i > start) {
@@ -160,9 +167,44 @@ std::optional<miniredis::processor::Reply> guardCurrentConnection(miniredis::sec
     return miniredis::security::guardRequest(security, clientSession(*context), arguments, context->peer);
 }
 
+// True for a line a web browser would send: an HTTP request line ("POST /
+// HTTP/1.1") or a Host header. A page in a browser can make the browser
+// send an HTTP request to this port; its body could hold commands. Like
+// Redis, the server closes such a connection at its first line, before any
+// later line runs.
+bool looksLikeHttp(const std::string& line)
+{
+    const auto startsWithNoCase = [&line](std::string_view prefix) {
+        if (line.size() < prefix.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < prefix.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(line[i])) != prefix[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (startsWithNoCase("host:")) {
+        return true;
+    }
+    for (const std::string_view method : {"get ", "post ", "put ", "head ", "delete ", "options ", "patch ",
+                                          "connect ", "trace "}) {
+        if (startsWithNoCase(method)) {
+            return line.find(" HTTP/") != std::string::npos;
+        }
+    }
+    return false;
+}
+
 LineHandler serviceLineHandler(miniredis::server::MiniRedisService& service, miniredis::security::Security* security)
 {
     return [&service, security](const std::string& line) -> Response {
+        if (looksLikeHttp(line)) {
+            miniredis::log::warning("tcp/line", "Closing a connection that sent an HTTP request to the line protocol "
+                                           "(possible cross-protocol request from a web page)");
+            return {ResponseStatus::Bye, "This port speaks the MiniRedis line protocol, not HTTP; closing"};
+        }
         if (auto guarded = guardCurrentConnection(security, splitWords(line))) {
             if (guarded->type == miniredis::processor::Reply::Type::Error) {
                 return {ResponseStatus::Error, std::move(guarded->text)};
@@ -394,8 +436,13 @@ bool TcpServer::Impl::canRead(const Connection& c) const
     if (c.lingering) {
         return true; // discard input until the client closes
     }
+    // Input waits while decoded requests pile up; but with none complete
+    // and none pending, reading goes on, or a partial request whose own
+    // bookkeeping exceeds the bound (many tiny arguments) could never
+    // finish. A partial request is bounded by the request size limit.
+    const bool nothingToRun = c.pending.empty() && !c.decoder->hasCompleteRequest();
     return !c.closing && c.unsent() < kOutputHighWater &&
-           c.decoder->bufferedBytes() < protocol->maxRequestBytes() + kInputSlack;
+           (nothingToRun || c.decoder->bufferedBytes() < protocol->maxRequestBytes() + kInputSlack);
 }
 
 bool TcpServer::Impl::finished(const Connection& c) const

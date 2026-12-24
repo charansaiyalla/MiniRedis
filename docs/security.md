@@ -68,6 +68,8 @@ With `MINIREDIS_AUTH=on`, `MINIREDIS_ALLOWED_ORIGINS` cannot be `*`: browsers se
 | `GET`, `MGET`, `EXISTS`, `TTL`, `SIZE`, `DBSIZE`, `PING`, `INFO`, `HELP`, `COMMANDS`; `GET /api/keys`, `GET /api/stats` | yes | yes | yes |
 | `SET`, `MSET`, `DELETE`, `INCR`, `DECR`, `EXPIRE`, `PERSIST` | no | yes | yes |
 | `CLEAR`, `FLUSHDB` | no | no | yes |
+| `CLUSTER INFO`, `NODES`, `HEALTH`, `MYID`, `REPLICATION`, `SHARDS`, `KEYSLOT`, `ROUTING`, `MIGRATIONS`, `HELP`; `GET /api/cluster` | yes | yes | yes |
+| `CLUSTER SETUP`, `MIGRATE`, `REBALANCE`, `PROMOTE`, `UNFENCE`, `FORGET` | no | no | yes |
 | `USERS`, `USERADD`, `USERDEL`, `USERROLE`; `GET/POST /api/users`, `DELETE /api/users/<name>` | no | no | yes |
 | `PASSWD <new>` and `PUT /api/users/<own name>` with a password (your own password) | yes | yes | yes |
 | `QUIT`, `EXIT`, `AUTH`; `GET /api/health`, `GET /api/session`, `POST /api/login`, `POST /api/logout` | no login needed | | |
@@ -123,7 +125,7 @@ POST /api/logout   -> ends the session and clears the cookie
 - **`SameSite=Strict`:** the browser does not send the cookie with requests started by other sites.
 - **CSRF token:** every `POST`, `PUT` and `DELETE` (except login and logout) must send the session's CSRF token in `X-CSRF-Token`, which is compared in constant time. A page from another origin can neither read the token (CORS) nor set the header without a preflight, which is refused.
 - **Foreign origins cannot write:** a state-changing request whose `Origin` is not in `MINIREDIS_ALLOWED_ORIGINS` gets 403 before it is handled. This also blocks login CSRF. Requests without `Origin` come from non-browser clients and are not affected.
-- **Lifetime:** a session ends after 30 minutes idle (`MINIREDIS_SESSION_TIMEOUT`) or 12 hours in all, at logout, when its user is deleted, and when an admin resets that user's password. Sessions are kept in memory, so a restart logs everyone out.
+- **Lifetime:** a session ends after 30 minutes idle (`MINIREDIS_SESSION_TIMEOUT`) or 12 hours in all, at logout, when its user is deleted, and when that user's password changes: an admin's reset ends all of the user's sessions; a user who changes their own password keeps the session they changed it from and every other session of theirs ends. The same holds over TCP and RESP: a connection authenticated with the old password is logged out at its next command (`PASSWD` by the user keeps its own connection). Sessions are kept in memory, so a restart logs everyone out.
 - **No session fixation:** every login creates a new session and drops the one in the request's cookie.
 - **Responses:** 401 means not logged in, 403 means the CSRF token is wrong or the role is too low, and 429 means throttled.
 
@@ -131,7 +133,7 @@ User management: `GET /api/users`, `POST /api/users {"username","password","role
 
 ## 7. Failed logins and rate limits
 
-- **Login throttle** (`LoginThrottle`): failures are counted per user name and per client address. After `MINIREDIS_LOGIN_MAX_FAILURES` (5) within `MINIREDIS_LOGIN_LOCKOUT` (60 s), that name or address is refused for 60 s, without the password being checked. A success clears the count.
+- **Login throttle** (`LoginThrottle`): failures are counted per user name and per client address. After `MINIREDIS_LOGIN_MAX_FAILURES` (5) within `MINIREDIS_LOGIN_LOCKOUT` (60 s), that name or address is refused for 60 s, without the password being checked. Each attempt is counted as a failure **before** the (slow) password check and cleared if it succeeds, so many parallel attempts cannot all pass the check before any failure is recorded. A success clears the count.
   - Counting by name stops distributed guessing of one account.
   - Counting by address stops one client trying many names.
   - The cost is that anyone can lock a known name out for a minute. The lockout is short for that reason.
@@ -153,6 +155,10 @@ Every response carries:
 
 CORS allows only the exact origins in `MINIREDIS_ALLOWED_ORIGINS`, with `Access-Control-Allow-Credentials: true`. It never uses a wildcard while authentication is on. Request bodies are limited (1 MiB), and command lines cannot contain line breaks.
 
+**DNS rebinding.** While the HTTP server listens on a loopback address (the default), it answers only requests whose `Host` header names a loopback host (`localhost`, `127.0.0.1`, `[::1]`, any port) or the host of an allowed origin; any other `Host` gets **421 Misdirected Request**. A web page on a hostile domain whose DNS name was re-pointed to 127.0.0.1 therefore cannot read or change a local server, even with authentication off. When the server listens on another address (behind a proxy, in a container), the `Host` is not checked.
+
+**Wrong protocol on the TCP ports.** The line protocol port closes a connection as soon as it receives an HTTP request line or a `Host:` header, before any later line runs (`This port speaks the MiniRedis line protocol, not HTTP; closing`), so a browser cannot be used to send commands to it from a web page. RESP needs a `*` array prefix, which no browser request starts with.
+
 ## 9. TLS
 
 MiniRedis has **no built-in TLS**: passwords and data cross the network in clear text unless something in front encrypts them. This is a deliberate choice for this project:
@@ -166,6 +172,16 @@ MiniRedis has **no built-in TLS**: passwords and data cross the network in clear
 | RESP and the line protocol | `stunnel` or an SSH tunnel (`ssh -L 6381:127.0.0.1:6381 host`), with the servers on `127.0.0.1` (the default). |
 
 Without TLS, use authentication only on trusted networks. On the loopback interface, which is the default, nothing leaves the machine.
+
+### Cluster bus
+
+Traffic between cluster nodes ([cluster.md](cluster.md#the-cluster-bus)) uses its own port and never shares one with clients.
+
+- **Authentication.** Every bus connection starts with a mutual challenge-response over `MINIREDIS_CLUSTER_SECRET` (at least 16 characters): both sides send random nonces and prove knowledge of the secret with HMAC-SHA-256 (libsodium's `crypto_auth_hmacsha256`) over the nonces and both node ids. The secret is never sent. Proofs are compared in constant time (`sodium_memcmp`).
+- **Authorization.** Only authenticated nodes of the same cluster name can send any other message. Client roles do not apply on the bus: a node that knows the secret is fully trusted. The access check happens once, on the node a client talks to, before a command is forwarded.
+- **No encryption or integrity protection** after the handshake. **Cluster authentication is not transport security:** the handshake proves that both ends know the secret, but everything after it (keys, values, votes, lease confirmations, shard maps) travels in clear text without a MAC. Someone who can watch the bus sees all data; someone who can modify or inject traffic in flight on an established connection could alter commands, replication records or coordination messages, and so break the ownership guarantees of [replication.md](replication.md#coordinated-promotion). Keep the bus on a private, trusted network: the Docker Compose file puts it on an internal Docker network with no route to the host ([deployment.md](deployment.md#docker-compose-cluster)). The server warns at start-up when the bus listens on a non-loopback address.
+- **Secret handling.** The secret has no command-line option (process arguments are visible to other users), is shown as `***` by `--print-config` and the configuration API, and is never logged. Rotating it requires restarting every node with the new secret; nodes with different secrets cannot talk.
+- **Limits.** The bus has its own connection limit (512), message size limit (64 MiB) and worker pool, so internal traffic cannot exhaust client resources and the other way round.
 
 ## 10. What is logged
 
@@ -192,7 +208,7 @@ libsodium is now the project's one required third-party library. CMake looks for
 
 ## 12. Limitations
 
-- No TLS (see [section 9](#9-tls)).
+- No TLS (see [section 9](#9-tls)), on the client ports or on the cluster bus. Cluster authentication is not encryption.
 - One database for all users: roles limit what a user may do, not which keys they see. There are no per-key permissions.
 - HTTP sessions are kept in memory: a restart logs everyone out. There is no "remember me".
 - The rate limit and the address throttle see the connecting address. Behind a reverse proxy that is the proxy's address, so all clients share one bucket. `X-Forwarded-For` is deliberately not trusted, because any client can forge it.

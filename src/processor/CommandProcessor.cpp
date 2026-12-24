@@ -1,6 +1,7 @@
 #include "processor/CommandProcessor.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
@@ -46,6 +47,14 @@ std::optional<std::chrono::seconds> parseTtlSeconds(const std::string& text)
         return std::nullopt;
     }
     return std::chrono::seconds{value};
+}
+
+std::string upperCase(std::string text)
+{
+    for (char& c : text) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    return text;
 }
 
 std::string invalidTtlMessage()
@@ -202,6 +211,10 @@ ReplyResult CommandProcessor::executeReply(const Command& command)
         result = dispatch(command);
     } catch (const miniredis::storage::MemoryLimitError& e) {
         return error(memoryLimitMessage(e));
+    } catch (const miniredis::storage::WriteRefusedError& e) {
+        // Refused at the commit point (for example a cluster primary whose
+        // write lease ran out while the write waited): nothing changed.
+        return error(e.what());
     }
     if (gated && result.status == CommandStatus::SUCCESS) {
         if (auto failed = gate_->afterWrite()) {
@@ -357,6 +370,15 @@ ReplyResult CommandProcessor::dispatch(const Command& command)
 
     case CommandType::COMMANDS:
         return success(commandList());
+
+    case CommandType::CLUSTER:
+        // A server with clustering enabled answers CLUSTER before it gets
+        // here (MiniRedisService's command router). Everywhere else there is
+        // no cluster: INFO says so, the rest is refused.
+        if (upperCase(args[0]) == "INFO") {
+            return success(Reply::bulk("cluster_enabled:0"));
+        }
+        return error("This instance has cluster support disabled.");
     }
 
     // Unreachable: validate() already rejected values outside the enum.

@@ -1,5 +1,7 @@
-# Container image for MiniRedisServer, the HTTP API used by the web GUI.
-# Used for deployment on Render (Docker web service); works with any Docker host.
+# Container image for MiniRedisServer, the HTTP API used by the web GUI, and
+# MiniRedisTcpServer / MiniRedisClient for cluster nodes. Used for deployment
+# on Render (Docker web service) and by deploy/docker-compose.cluster.yml (a
+# three-node cluster: docs/deployment.md); works with any Docker host.
 #
 #   docker build -t miniredis-server .
 #   docker run --rm -p 8080:8080 -e MINIREDIS_ALLOWED_ORIGINS=http://localhost:5173 miniredis-server
@@ -42,17 +44,22 @@ COPY tests ./tests
 COPY benchmarks ./benchmarks
 
 # The server option downloads two pinned, hash-checked header-only libraries
-# (see cmake/MiniRedisServerDependencies.cmake).
+# (see cmake/MiniRedisServerDependencies.cmake). Compiler jobs are bounded
+# (compiling the HTTP server and its tests takes much memory per job; with
+# one job per core, a build in a 7 GB Docker Desktop VM failed): raise BUILD_JOBS on a
+# builder with more memory, e.g. docker build --build-arg BUILD_JOBS=8 .
+ARG BUILD_JOBS=4
 RUN cmake -S . -B build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DMINIREDIS_BUILD_SERVER=ON \
         -DMINIREDIS_BUILD_BENCHMARKS=OFF \
-    && cmake --build build \
-    && ctest --test-dir build --output-on-failure --exclude-regex "^E2E\."
-# Unit, concurrency, thread pool, networking, stress, service and HTTP API
-# tests run during the image build, so a broken build never deploys. The E2E transcript tests are run on
-# the development machine instead (they compare console transcripts and have
-# only been verified on Windows).
+    && cmake --build build --parallel ${BUILD_JOBS} \
+    && ctest --test-dir build --output-on-failure --exclude-regex "^(E2E\.|ClusterProcess$)"
+# Unit, concurrency, thread pool, networking, stress, service, cluster unit
+# and HTTP API tests run during the image build, so a broken build never
+# deploys. The E2E transcript tests and the multi-process cluster tests run on
+# the development machine instead: they have only been verified on Windows,
+# and the cluster tests start many processes and need several hundred MB.
 
 # --- Runtime stage ------------------------------------------------------------
 FROM ubuntu:24.04
@@ -63,7 +70,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --no-create-home --shell /usr/sbin/nologin miniredis \
     && mkdir /data && chown miniredis /data
-COPY --from=build /src/build/MiniRedisServer /usr/local/bin/MiniRedisServer
+COPY --from=build /src/build/MiniRedisServer /src/build/MiniRedisTcpServer /src/build/MiniRedisClient \
+     /usr/local/bin/
 
 # Listen on all interfaces inside the container. Render sets PORT itself;
 # 8080 is the default for other hosts. Set MINIREDIS_ALLOWED_ORIGINS to the
@@ -81,4 +89,9 @@ ENV MINIREDIS_HOST=0.0.0.0 \
 
 USER miniredis
 EXPOSE 8080
+# GET /api/health is public and answers 503 when a component is down; bash's
+# /dev/tcp avoids adding curl to the image. (Cluster nodes running
+# MiniRedisTcpServer override this in the Compose file.)
+HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=3 \
+    CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/${PORT} && printf 'GET /api/health HTTP/1.0\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
 CMD ["/usr/local/bin/MiniRedisServer"]

@@ -167,10 +167,35 @@ void appendAofRecord(std::string& out, std::uint64_t sequence, const std::vector
         putString(payload, mutation.key);
         putString(payload, mutation.value);
     }
+    if (payload.size() > kMaxRecordBytes) {
+        // Recovery would reject it (and the length field is 32 bits).
+        throw std::length_error("a write group of " + std::to_string(payload.size()) +
+                                " bytes exceeds the append-only file's record limit of " +
+                                std::to_string(kMaxRecordBytes) + " bytes");
+    }
     out += 'R';
     putU32(out, static_cast<std::uint32_t>(payload.size()));
     putU32(out, crc32(payload));
     out += payload;
+}
+
+std::optional<AofRecord> decodeAofRecord(std::string_view bytes)
+{
+    Reader reader(bytes);
+    std::uint8_t type = 0;
+    std::uint32_t length = 0;
+    std::uint32_t checksum = 0;
+    std::string_view payload;
+    if (!reader.u8(type) || !reader.u32(length) || !reader.u32(checksum) || type != 'R' ||
+        length > kMaxRecordBytes || !reader.bytes(payload, length) ||
+        bytes.size() != kRecordHeaderBytes + length || crc32(payload) != checksum) {
+        return std::nullopt;
+    }
+    AofRecord record;
+    if (!decodePayload(payload, record)) {
+        return std::nullopt;
+    }
+    return record;
 }
 
 AofScan scanAof(std::string_view content, bool lastSegment)

@@ -447,7 +447,12 @@ void connectionChurnLeaksNothing()
     CHECK(waitUntil([&] { return server.activeConnections() == 0; }));
     // Clients that vanish before accept() are never counted.
     CHECK(server.acceptedConnections() + server.rejectedConnections() <= 300);
-    CHECK(server.acceptedConnections() >= 100);
+    // At least a third of the churn reached accept(). How it splits between
+    // admitted and refused depends on how fast clients come and go: with 8
+    // slots, a client that arrives before departed ones were noticed is
+    // refused (Linux connects much faster than Windows, so most are).
+    CHECK(server.acceptedConnections() + server.rejectedConnections() >= 100);
+    CHECK(server.acceptedConnections() >= config.maxConnections);
     Client client("127.0.0.1", port);
     client.ping();
     CHECK(server.running());

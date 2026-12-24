@@ -133,9 +133,11 @@ export function usePolling<T>(fetcher: () => Promise<T>, options: PollingOptions
     wasLive.current = live;
   }, [request, live]);
 
+  // Data kept from before a disconnection (polling disabled) is stale too.
   const stale =
     data !== undefined &&
-    (error !== undefined ||
+    (!enabled ||
+      error !== undefined ||
       (live && updatedAt !== undefined && intervalMs !== undefined && now - updatedAt.getTime() > 2 * intervalMs + 1000));
 
   return { data, error, loading, updatedAt, stale, reload: request };

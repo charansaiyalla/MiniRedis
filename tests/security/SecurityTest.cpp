@@ -444,7 +444,13 @@ void guardEnforcesRoles()
     CHECK(isError(run(reader, {"INCR", "k"}), "NOPERM"));
     CHECK(isError(run(reader, {"USERS"}), "NOPERM"));
     CHECK(isError(run(reader, {"PASSWD", "writer", "hijacked-pw"}), "NOPERM"));
+    // A second connection of the same user is logged out by a password
+    // change on the first; the first stays logged in.
+    ClientSession readerElsewhere;
+    CHECK(run(readerElsewhere, {"AUTH", "reader", "reader-password"})->text == "OK");
     CHECK(run(reader, {"PASSWD", "reader-password-2"})->text == "OK");
+    CHECK(!run(reader, {"GET", "k"}));
+    CHECK(isError(run(readerElsewhere, {"GET", "k"}), "NOAUTH"));
 
     ClientSession writer;
     CHECK(run(writer, {"AUTH", "writer", "writer-password"})->text == "OK");
@@ -471,6 +477,11 @@ void guardEnforcesRoles()
     // A deleted user's connection is logged out.
     CHECK(isError(run(writer, {"GET", "k"}), "NOAUTH"));
     CHECK(run(admin, {"PASSWD", "reader", "reset-password"})->text == "OK");
+    // An administrator's reset logs the user's open connections out.
+    CHECK(isError(run(reader, {"GET", "k"}), "NOAUTH"));
+    // An admin who resets their own password stays logged in.
+    CHECK(run(admin, {"PASSWD", "admin", "admin-password-2"})->text == "OK");
+    CHECK(!run(admin, {"FLUSHDB"}));
 
     // LOGOUT, and a failed AUTH, end a login.
     CHECK(run(admin, {"LOGOUT"})->text == "OK");
